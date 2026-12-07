@@ -99,8 +99,9 @@ def _run_headless_monitor(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cam = mujoco.MjvCamera()
-    cam.lookat[:] = [0.54, 0.01, 0.32]
-    cam.distance = 0.35
+    palm_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "palm")
+    cam.lookat[:] = data.xpos[palm_id] + np.array([0.05, 0.0, 0.0]) if palm_id != -1 else [0.54, 0.01, 0.32]
+    cam.distance = 0.32
     cam.azimuth = 140.0
     cam.elevation = -25.0
     renderer = mujoco.Renderer(model, height=480, width=480)
@@ -160,6 +161,8 @@ def _run_headless_monitor(
                 gate_events.append({"frame": frame_idx, "fingers": contradictions})
 
             if captured_vis["frame"] is not None and (frame_idx % args.sample_every == 0 or contradictions):
+                if palm_id != -1:
+                    cam.lookat[:] = data.xpos[palm_id] + np.array([0.05, 0.0, 0.0])
                 renderer.update_scene(data, camera=cam)
                 sim_rgb = renderer.render()
                 pair = _render_monitor_pair(captured_vis["frame"], sim_rgb, frame_idx, latest_hand_qpos, contradictions)
