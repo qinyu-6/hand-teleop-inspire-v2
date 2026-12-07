@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Conda 安装包
+Miniconda3-*.sh
+
+# OpenNI SDK 二进制、压缩包、日志
+camera_input/OpenNI-Linux-x64-2.3/
+camera_input/*.zip
+camera_input/Log/
+
+# 第三方仓库
+third_party/
+
+# MuJoCo 模型资源（体积大，示例场景保留 XML 即可）
+example/scene/*/assets/
+example/scene/meshes/
+example/scene/dexforce/assets/
+example/scene/rm65_inspire_dual_assets/
+
+# 大文件
+*.bag
+*.mp4
+*.avi
+*.stl
+*.obj
+*.png
+*.ppm
+
+# IDE
+.vscode/
+.idea/

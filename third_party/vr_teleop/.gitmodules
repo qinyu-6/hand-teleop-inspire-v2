@@ -1,0 +1,10 @@
+[submodule "third_party/mujoco_menagerie"]
+	path = third_party/mujoco_menagerie
+	url = git@github.com:wengmister/mujoco_menagerie.git
+[submodule "third_party/AnyDexRetarget"]
+	path = third_party/AnyDexRetarget
+	url = https://github.com/qqsq12321/AnyDexRetarget.git
+
+[submodule "third_party/rm_models"]
+	path = third_party/rm_models
+	url = https://github.com/RealManRobot/rm_models.git

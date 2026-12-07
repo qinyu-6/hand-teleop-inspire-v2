@@ -1,0 +1,29 @@
+# Large datasets, pretrained weights, logs, and recorded outputs
+datasets/
+weights/
+wheels/
+outputs/
+third_party/ReJSHand/train_log/
+third_party/ReJSHand/models/*.pkl
+third_party/vr_teleop/camera_input/Log/
+third_party/vr_teleop/camera_input/OpenNI-Linux-x64-2.3/
+third_party/vr_teleop/camera_input/OpenNI-Linux-x64-2.3.zip
+
+# Heavy 3D CAD / asset / video files inside vendored third_party repos
+third_party/vr_teleop/third_party/rm_models/
+third_party/vr_teleop/third_party/mujoco_menagerie/
+third_party/vr_teleop/third_party/AnyDexRetarget/assets/
+third_party/vr_teleop/example/scene/
+*.mp4
+*.zip
+*.STEP
+*.step
+*.stp
+*.sldprt
+
+# Python / IDE / build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.log
+.DS_Store
