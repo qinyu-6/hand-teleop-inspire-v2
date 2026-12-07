@@ -115,7 +115,7 @@ class Trainer:
         '''
         model = HandNet(self.cfg)
         print(count_parameters_and_memory(model))
-        torch.cuda.set_per_process_memory_fraction(0.55, self.local_rank)
+        torch.cuda.set_per_process_memory_fraction(0.90, self.local_rank)
         device = 'cuda'
         model.to(device)
 
