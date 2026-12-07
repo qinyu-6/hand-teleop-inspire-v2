@@ -64,7 +64,7 @@ _CONFIG = dict(
     ),
     TRAIN=dict(
         DATALOADER=dict(
-            MINIBATCH_SIZE_PER_DIVICE=8,
+            MINIBATCH_SIZE_PER_DIVICE=4,
             MINIBATCH_PER_EPOCH=1024,
             NAME="train"
         ),
