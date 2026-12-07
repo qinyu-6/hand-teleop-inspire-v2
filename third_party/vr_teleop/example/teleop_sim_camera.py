@@ -8,8 +8,18 @@ sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "third_party" /
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "camera_input"))
 
 import argparse
+import json
+import math
+import os
+import shutil
 import time
 from pathlib import Path
+from unittest.mock import patch
+
+if "--headless-monitor" in sys.argv:
+    os.environ.setdefault("MUJOCO_GL", "egl")
+
+import cv2
 import mujoco
 import numpy as np
 from mujoco import viewer
@@ -46,6 +56,137 @@ ROBOT_CONFIGS = {
         "hand_qpos_mapping": [8, 9, 10, 11, 0, 1, 2, 3, 6, 7, 4, 5],
     }
 }
+
+def _render_monitor_pair(
+    vis_cam: np.ndarray,
+    sim_rgb: np.ndarray,
+    frame_idx: int,
+    qpos: np.ndarray | None,
+    contradictions: list[str],
+) -> np.ndarray:
+    """Combine camera debug view and MuJoCo Inspire Hand render side-by-side."""
+    sim_bgr = cv2.cvtColor(sim_rgb, cv2.COLOR_RGB2BGR)
+    h = vis_cam.shape[0]
+    sim_resized = cv2.resize(sim_bgr, (h, h), interpolation=cv2.INTER_LINEAR)
+    cv2.putText(sim_resized, f"MuJoCo Inspire Hand (f={frame_idx})", (10, 26),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    if qpos is not None:
+        cv2.putText(sim_resized, f"I:{np.round(qpos[0:2],2)} M:{np.round(qpos[2:4],2)}", (10, 52),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+        cv2.putText(sim_resized, f"P:{np.round(qpos[4:6],2)} R:{np.round(qpos[6:8],2)}", (10, 72),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+        cv2.putText(sim_resized, f"T:{np.round(qpos[8:12],2)}", (10, 92),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+    if contradictions:
+        cv2.putText(sim_resized, f"GATE: {','.join(contradictions)}", (10, h - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+    return np.hstack([vis_cam, sim_resized])
+
+
+def _run_headless_monitor(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    config: dict,
+    camera_input: CameraInputAdapter,
+    hand_retargeter: HandRetargeter,
+    tracker: WristTracker,
+    args: argparse.Namespace,
+) -> None:
+    """Run teleop_sim_camera headlessly on live camera and save Camera+MuJoCo snapshots."""
+    out_dir = Path(args.monitor_dir).expanduser().resolve()
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cam = mujoco.MjvCamera()
+    cam.lookat[:] = [0.54, 0.01, 0.32]
+    cam.distance = 0.35
+    cam.azimuth = 140.0
+    cam.elevation = -25.0
+    renderer = mujoco.Renderer(model, height=480, width=480)
+
+    num_arm_actuators = config["num_arm_actuators"]
+    num_hand_actuators = config["num_hand_actuators"]
+    mapping = config.get("hand_qpos_mapping")
+    latest_hand_qpos = None
+    captured_vis: dict[str, np.ndarray | None] = {"frame": None}
+
+    def _fake_imshow(_win: str, img: np.ndarray) -> None:
+        captured_vis["frame"] = img.copy()
+
+    t_start = time.time()
+    frame_idx = 0
+    valid_frames = 0
+    tiles: list[np.ndarray] = []
+    gate_events: list[dict] = []
+
+    with (
+        patch.object(cv2, "imshow", side_effect=_fake_imshow),
+        patch.object(cv2, "waitKey", return_value=-1),
+    ):
+        while time.time() - t_start < args.seconds:
+            captured_vis["frame"] = None
+            ok = camera_input.poll()
+            contradictions: list[str] = []
+
+            if ok:
+                valid_frames += 1
+                wrist = camera_input.get_wrist_pose("right")
+                if wrist is not None:
+                    tracker.update(*wrist)
+                if hand_retargeter.available:
+                    pts = camera_input.get_landmarks_mediapipe("right")
+                    if pts is not None:
+                        result = hand_retargeter.retarget_mediapipe(pts)
+                        if result is not None:
+                            latest_hand_qpos = result
+                            states = camera_input.get_finger_states()
+                            for name, sl in FINGER_QPOS_SLICES.items():
+                                if states.get(name, 1) == 0:
+                                    seg = np.array(latest_hand_qpos[list(sl)])
+                                    if np.all(seg < CURLED_QPOS_TH):
+                                        contradictions.append(name)
+
+            if latest_hand_qpos is not None:
+                mapped = latest_hand_qpos[mapping] if mapping else latest_hand_qpos
+                data.ctrl[num_arm_actuators : num_arm_actuators + num_hand_actuators] = (
+                    mapped[:num_hand_actuators]
+                )
+
+            for _ in range(10):
+                mujoco.mj_step(model, data)
+
+            if contradictions:
+                gate_events.append({"frame": frame_idx, "fingers": contradictions})
+
+            if captured_vis["frame"] is not None and (frame_idx % args.sample_every == 0 or contradictions):
+                renderer.update_scene(data, camera=cam)
+                sim_rgb = renderer.render()
+                pair = _render_monitor_pair(captured_vis["frame"], sim_rgb, frame_idx, latest_hand_qpos, contradictions)
+                cv2.imwrite(str(out_dir / f"frame_{frame_idx:05d}.png"), pair)
+                if len(tiles) < 12:
+                    tiles.append(cv2.resize(pair, (560, 240), interpolation=cv2.INTER_AREA))
+
+            frame_idx += 1
+
+    if tiles:
+        cols = 3
+        rows = math.ceil(len(tiles) / cols)
+        sheet = np.zeros((rows * 240, cols * 560, 3), dtype=np.uint8)
+        for idx, tile in enumerate(tiles):
+            r, c = divmod(idx, cols)
+            sheet[r * 240 : (r + 1) * 240, c * 560 : (c + 1) * 560] = tile
+        cv2.imwrite(str(out_dir / "contact_sheet.png"), sheet)
+
+    summary = {
+        "total_frames": frame_idx,
+        "valid_hand_frames": valid_frames,
+        "gate_contradictions": len(gate_events),
+        "out_dir": str(out_dir),
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[HeadlessMonitor] {json.dumps(summary)}")
+
 
 def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     model = mujoco.MjModel.from_xml_path(str(Path(config["scene_xml"]).resolve()))
@@ -84,6 +225,9 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     num_hand_actuators = config["num_hand_actuators"]
 
     try:
+        if args.headless_monitor:
+            _run_headless_monitor(model, data, config, camera_input, hand_retargeter, tracker, args)
+            return
         with viewer.launch_passive(model, data) as vis:
             vis.cam.azimuth = 140.0
             vis.cam.elevation = -25.0
@@ -140,6 +284,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--robot", default="rm65_inspire")
     parser.add_argument("--position-scale", type=float, default=1.5)
+    parser.add_argument("--headless-monitor", action="store_true")
+    parser.add_argument("--seconds", type=float, default=8.0)
+    parser.add_argument("--sample-every", type=int, default=8)
+    parser.add_argument(
+        "--monitor-dir",
+        default=str(_Path(__file__).resolve().parent.parent.parent.parent / "outputs" / "live_monitor"),
+    )
     args = parser.parse_args()
     config = ROBOT_CONFIGS[args.robot]
     _run_single_arm(config, args)

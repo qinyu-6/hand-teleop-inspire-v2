@@ -3,13 +3,14 @@
 含：五指可视化 + 4/20 对调校正 + 按手指阈值 EMA 状态 + TipDiag + middle TIP 向掌心推（实验）
 """
 from collections import deque
+from pathlib import Path
 import cv2
 import numpy as np
 import mediapipe as mp
 from openni import openni2
 import time
 
-REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
+REDIST_PATH = str(Path(__file__).resolve().parent / "OpenNI-Linux-x64-2.3" / "Redist")
 COLOR_DEVICE = 2 
 
 Y_OFFSET = 0
