@@ -70,7 +70,7 @@ _CONFIG = dict(
         ),
 				
         WEIGHT_DECAY=1e-2,
-        BASE_LR=5e-4,
+        BASE_LR=1e-4,
         WARMUP_EPOCH=5,
         DUMP_EPOCH_INTERVAL=5,
         DO_EVAL=False,
