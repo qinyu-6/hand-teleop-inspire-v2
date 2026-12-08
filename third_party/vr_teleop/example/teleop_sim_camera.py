@@ -28,6 +28,7 @@ from util.quaternion import matrix_to_quaternion
 from util.wrist_tracker import WristTracker
 from util.hand_retarget import (
     HandRetargeter,
+    apply_extension_guard,
     default_mediapipe_inspire_config_path,
 )
 
@@ -143,7 +144,9 @@ def _run_headless_monitor(
                     if pts is not None:
                         result = hand_retargeter.retarget_mediapipe(pts)
                         if result is not None:
-                            latest_hand_qpos = result
+                            latest_hand_qpos = apply_extension_guard(
+                                result, camera_input.get_finger_extension_alphas(), FINGER_QPOS_SLICES
+                            )
                             states = camera_input.get_finger_states()
                             for name, sl in FINGER_QPOS_SLICES.items():
                                 if states.get(name, 1) == 0:
@@ -255,7 +258,9 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                         if pts is not None:
                             result = hand_retargeter.retarget_mediapipe(pts)
                             if result is not None:
-                                latest_hand_qpos = result
+                                latest_hand_qpos = apply_extension_guard(
+                                    result, camera_input.get_finger_extension_alphas(), FINGER_QPOS_SLICES
+                                )
 
                                 # ---- QposDiag：约每 2 秒一次 ----
                                 if int(time.time() * 10) % 20 == 0:

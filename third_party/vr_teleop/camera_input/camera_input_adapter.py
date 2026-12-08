@@ -53,6 +53,14 @@ LEN_STRAIGHT_TH = {
 
 _TIP_INDICES = (4, 8, 12, 16, 20)
 _FINGER_ORDER = ("thumb", "index", "middle", "ring", "pinky")
+_BEND_CHAINS = {
+    "thumb":  (0, 1, 2, 3, 4),
+    "index":  (0, 5, 6, 7, 8),
+    "middle": (0, 9, 10, 11, 12),
+    "ring":   (0, 13, 14, 15, 16),
+    "pinky":  (0, 17, 18, 19, 20),
+}
+_BEND_EMA_ALPHA = 0.35
 
 
 class CameraInputAdapter:
@@ -74,7 +82,7 @@ class CameraInputAdapter:
         self._hands = self._mp_hands.Hands(
             static_image_mode=False, 
             max_num_hands=1,
-            model_complexity=0, 
+            model_complexity=1,
             min_detection_confidence=0.5, 
             min_tracking_confidence=0.5,
         )
@@ -98,8 +106,11 @@ class CameraInputAdapter:
         self._warmup_count = 0
         self._calib_start_time = None
         self._calib_lengths = []
-        
+        self._calib_bends = []
+
         self._base_lengths = None
+        self._base_bends = None
+        self._world_scale = 1.0
         self._base_chain_segs = None
         self._frame_count = 0
         self._last_fps_time = time.time()
@@ -107,7 +118,9 @@ class CameraInputAdapter:
         self._latest_index_flexion = 0.0
 
         self._len_ema = {n: None for n in FINGER_CHAINS}
+        self._bend_ema = {n: None for n in FINGER_CHAINS}
         self._len_state = {n: 1 for n in FINGER_CHAINS}
+        self._ext_alphas = {n: 0.0 for n in FINGER_CHAINS}
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -173,6 +186,20 @@ class CameraInputAdapter:
             angles.append(float(np.arccos(c)))
         return float(np.mean(angles)) / np.pi
 
+    @staticmethod
+    def _finger_bend_3d(world_landmarks, chain_with_wrist):
+        pts = world_landmarks[list(chain_with_wrist)]
+        segs = np.diff(pts, axis=0)
+        total = 0.0
+        for j in range(len(segs) - 1):
+            a, b = segs[j], segs[j + 1]
+            na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+            if na < 1e-6 or nb < 1e-6:
+                continue
+            cos_val = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+            total += float(np.arccos(cos_val))
+        return total
+
     def _update_len_states(self, world_landmarks):
         if self._base_lengths is None:
             return None, None
@@ -190,6 +217,19 @@ class CameraInputAdapter:
                 self._len_state[name] = 0
             elif ema > LEN_STRAIGHT_TH[name]:
                 self._len_state[name] = 1
+
+            bend = self._finger_bend_3d(world_landmarks, _BEND_CHAINS[name])
+            prev_b = self._bend_ema[name]
+            bend_ema = bend if prev_b is None else (_BEND_EMA_ALPHA * bend + (1.0 - _BEND_EMA_ALPHA) * prev_b)
+            self._bend_ema[name] = bend_ema
+
+            if self._base_bends is not None:
+                ex_bend = max(0.0, bend_ema - self._base_bends[name])
+                s_bend = float(np.clip(1.0 - (ex_bend - 0.25) / 0.55, 0.0, 1.0))
+                s_len = float(np.clip((ema - 0.82) / 0.13, 0.0, 1.0))
+                self._ext_alphas[name] = s_bend * s_len
+            else:
+                self._ext_alphas[name] = 0.0
         return dict(self._len_ema), dict(self._len_state)
 
     def poll(self) -> bool:
@@ -247,12 +287,19 @@ class CameraInputAdapter:
 
             if elapsed < 2.0:
                 current_lengths = [float(np.linalg.norm(world_landmarks[idx] - world_landmarks[0])) for idx in tip_indices]
+                current_bends = [self._finger_bend_3d(world_landmarks, _BEND_CHAINS[n]) for n in _FINGER_ORDER]
                 self._calib_lengths.append(current_lengths)
+                self._calib_bends.append(current_bends)
             else:
                 if len(self._calib_lengths) > 0:
                     self._base_lengths = np.percentile(np.array(self._calib_lengths), 90, axis=0)
-                    print("[Calibration Success] Base 3D wrist->tip lengths (thumb/index/middle/ring/pinky, m):")
-                    print(f"  {np.round(self._base_lengths, 4)}")
+                    bends_p25 = np.percentile(np.array(self._calib_bends), 25, axis=0)
+                    self._base_bends = {n: float(bends_p25[i]) for i, n in enumerate(_FINGER_ORDER)}
+                    self._world_scale = float(np.clip(0.170 / max(float(self._base_lengths[2]), 1e-4), 0.90, 1.35))
+                    print("[Calibration Success] Base 3D wrist->tip lengths (m):", np.round(self._base_lengths, 4),
+                          f"scale={self._world_scale:.2f}")
+                    print("[Calibration Success] Base 3D open bends (rad):",
+                          {n: round(self._base_bends[n], 2) for n in _FINGER_ORDER})
                 else:
                     self._calib_start_time = None
 
@@ -306,7 +353,7 @@ class CameraInputAdapter:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, diag_color, 1)
 
         self._latest_index_flexion = self._finger_flexion(raw_landmarks, (5, 6, 7, 8))
-        self._latest_landmarks_21x3 = world_landmarks
+        self._latest_landmarks_21x3 = world_landmarks * self._world_scale
 
         self._latest_pinch = float(np.linalg.norm(world_landmarks[4] - world_landmarks[8]))
 
@@ -399,6 +446,9 @@ class CameraInputAdapter:
 
     def get_finger_states(self, side="right"):
         return dict(self._len_state)
+
+    def get_finger_extension_alphas(self, side="right"):
+        return dict(self._ext_alphas)
 
     def stop(self):
         self._cap.release()

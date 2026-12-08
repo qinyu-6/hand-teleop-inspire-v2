@@ -34,6 +34,7 @@ for _p in (_VR_TELEOP_DIR, _ANYDEX_DIR, _CAMERA_DIR):
 import camera_input_adapter as cia  # noqa: E402
 from util.hand_retarget import (  # noqa: E402
     HandRetargeter,
+    apply_extension_guard,
     default_mediapipe_inspire_config_path,
 )
 
@@ -104,7 +105,7 @@ def _build_offline_adapter(colors: list[np.ndarray], depths: list[np.ndarray]) -
     adapter._hands = adapter._mp_hands.Hands(
         static_image_mode=False,
         max_num_hands=1,
-        model_complexity=0,
+        model_complexity=1,
         min_detection_confidence=0.5,
         min_tracking_confidence=0.5,
     )
@@ -124,13 +125,18 @@ def _build_offline_adapter(colors: list[np.ndarray], depths: list[np.ndarray]) -
     adapter._warmup_count = 0
     adapter._calib_start_time = None
     adapter._calib_lengths = []
+    adapter._calib_bends = []
     adapter._base_lengths = None
+    adapter._base_bends = None
+    adapter._world_scale = 1.0
     adapter._base_chain_segs = None
     adapter._frame_count = 0
     adapter._last_fps_time = time.time()
     adapter._latest_index_flexion = 0.0
     adapter._len_ema = {n: None for n in cia.FINGER_CHAINS}
+    adapter._bend_ema = {n: None for n in cia.FINGER_CHAINS}
     adapter._len_state = {n: 1 for n in cia.FINGER_CHAINS}
+    adapter._ext_alphas = {n: 0.0 for n in cia.FINGER_CHAINS}
     return adapter
 
 
@@ -267,6 +273,9 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
                 if pts is not None:
                     res = retargeter.retarget_mediapipe(pts)
                     if res is not None:
+                        res = apply_extension_guard(
+                            res, adapter.get_finger_extension_alphas("right"), _FINGER_QPOS_SLICES
+                        )
                         latest_qpos = res
                         qpos_history.append(res.copy())
                         states = adapter.get_finger_states("right")

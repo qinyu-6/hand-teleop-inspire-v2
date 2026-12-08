@@ -143,3 +143,24 @@ class HandRetargeter:
         if np.allclose(mediapipe_pts, 0):
             return None
         return self._retargeter.retarget(mediapipe_pts)
+
+
+def apply_extension_guard(
+    qpos: np.ndarray,
+    ext_alphas: dict[str, float] | None,
+    finger_slices: dict[str, tuple[int, ...]],
+) -> np.ndarray:
+    """Attenuate residual flexion on fingers verified straight relative to open-palm baseline."""
+    if not ext_alphas:
+        return qpos
+    out = np.array(qpos, dtype=np.float32, copy=True)
+    for name, sl in finger_slices.items():
+        alpha = float(np.clip(ext_alphas.get(name, 0.0), 0.0, 1.0))
+        if alpha <= 0.0:
+            continue
+        idx = list(sl)
+        seg = out[idx] * (1.0 - alpha)
+        if alpha > 0.5:
+            seg = np.maximum(seg, 0.0)
+        out[idx] = seg
+    return out
