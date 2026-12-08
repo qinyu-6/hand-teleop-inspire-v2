@@ -1,6 +1,7 @@
 "ReJSHand"
 
 import argparse
+import json
 import os
 import subprocess
 import time
@@ -21,6 +22,9 @@ warnings.filterwarnings("ignore", category=ResourceWarning)
 from hand_net import HandNet
 from cfg import _CONFIG
 from dataset import build_train_loader
+from eval_datataset import HandMeshEvalDataset
+from evaluator import Evaluator
+from torch.utils.data import DataLoader, Subset
 from utils import GPUMemoryMonitor, get_log_model_dir
 
 import torch.multiprocessing
@@ -147,9 +151,71 @@ class Trainer:
         self.model = model
         self.model.train()
 
+        self.best_avg_loss = float("inf")
+        self.best_epoch = -1
+        self.bad_epochs = 0
+        self.consec_nan_skips = 0
+        self._load_health_state()
+
         #if self.rank == 0:
         logger.info("Training start...")
         #logger.info("\n{}".format(model))
+
+    def _health_state_path(self):
+        return os.path.join(self.log_model_dir, "health_state.json")
+
+    def _load_health_state(self):
+        path = self._health_state_path()
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                self.best_avg_loss = float(st.get("best_avg_loss", float("inf")))
+                self.best_epoch = int(st.get("best_epoch", -1))
+            except Exception:
+                pass
+
+    def _save_health_state(self):
+        os.makedirs(self.log_model_dir, exist_ok=True)
+        with open(self._health_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"best_avg_loss": self.best_avg_loss, "best_epoch": self.best_epoch}, f, indent=2)
+
+    def _append_health_log(self, line: str):
+        os.makedirs("./train_log", exist_ok=True)
+        with open("./train_log/health_summary.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def _check_model_weights_finite(self, model_to_check) -> bool:
+        for name, param in model_to_check.state_dict().items():
+            if torch.is_floating_point(param) and not torch.isfinite(param).all():
+                logger.error(f"[Watchdog] Non-finite weight detected in {name}!")
+                return False
+        return True
+
+    def _quick_val_check(self, num_samples: int = 320):
+        """Run a lightweight validation check without disturbing training state."""
+        val_cfg = self.cfg.get("VAL", {})
+        bmk = val_cfg.get("BMK", {})
+        json_path = bmk.get("json_path", "")
+        if not json_path or not os.path.exists(json_path):
+            return
+        ds = HandMeshEvalDataset(json_path, val_cfg["IMAGE_SHAPE"], bmk["scale_enlarge"])
+        sub = Subset(ds, range(min(num_samples, len(ds))))
+        dl = DataLoader(sub, batch_size=val_cfg.get("BATCH_SIZE", 16), shuffle=False, num_workers=0)
+        evaluator = Evaluator(dl, img_size=val_cfg["IMAGE_SHAPE"], val_root_index=val_cfg.get("ROOT_INDEX", 9))
+        was_training = self.model.training
+        res = evaluator.evaluate(self.model)
+        if was_training:
+            self.model.train()
+        msg = (
+            f"[ValSummary] epoch={self.epoch + 1} samples={len(sub)} "
+            f"pa_mpjpe_mm={res['pa_mpjpe'] * 1000:.2f} "
+            f"mpjpe_mm={res['mpjpe'] * 1000:.2f} "
+            f"pa_mpvpe_mm={res['pa_mpvpe'] * 1000:.2f} "
+            f"auc={res['auc']:.4f}"
+        )
+        logger.info(msg)
+        self._append_health_log(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}")
 
 
     def train_in_epoch(self):
@@ -185,9 +251,45 @@ class Trainer:
     def before_epoch(self):
         self.train_loader = build_train_loader(self.cfg["TRAIN"]["DATALOADER"]["MINIBATCH_SIZE_PER_DIVICE"])
         self.model.train()
+        self._epoch_losses = []
+        self._epoch_max_grad = 0.0
+        self._epoch_nan_skips = 0
 
     def after_epoch(self):
-        self.save_ckpt()
+        avg_loss = float(np.mean(self._epoch_losses)) if self._epoch_losses else float("inf")
+        is_best = avg_loss < self.best_avg_loss
+        if is_best:
+            self.best_avg_loss = avg_loss
+            self.best_epoch = self.epoch + 1
+            self.bad_epochs = 0
+            self._save_health_state()
+        elif self.best_avg_loss < float("inf") and avg_loss > self.best_avg_loss * 1.45:
+            self.bad_epochs += 1
+        else:
+            self.bad_epochs = 0
+
+        summary = (
+            f"[EpochSummary] epoch={self.epoch + 1} avg_loss={avg_loss:.4f} "
+            f"best_loss={self.best_avg_loss:.4f}(ep{self.best_epoch}) "
+            f"max_grad={self._epoch_max_grad:.2f} nan_skips={self._epoch_nan_skips} "
+            f"bad_epochs={self.bad_epochs}"
+        )
+        logger.info(summary)
+        self._append_health_log(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {summary}")
+
+        self.save_ckpt(save_best=is_best)
+
+        if self.bad_epochs >= 2:
+            err = (
+                f"[Watchdog] Loss diverged for {self.bad_epochs} consecutive epochs "
+                f"(avg_loss={avg_loss:.4f} vs best={self.best_avg_loss:.4f} at ep{self.best_epoch}). Stopping!"
+            )
+            logger.error(err)
+            self._append_health_log(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {err}")
+            raise RuntimeError(err)
+
+        if (self.epoch + 1) % 10 == 0:
+            self._quick_val_check(num_samples=320)
 
     def train_in_iter(self):
         for self.iter in range(self.max_iter):
@@ -225,8 +327,12 @@ class Trainer:
             losses = self.model(image, batch_data)
             loss = losses['total_loss']
         if not torch.isfinite(loss):
-            logger.warning(f"Non-finite loss at e:{self.epoch}[{self.iter}], skipping step")
+            self._epoch_nan_skips += 1
+            self.consec_nan_skips += 1
+            logger.warning(f"Non-finite loss at e:{self.epoch}[{self.iter}], skipping step (consec={self.consec_nan_skips})")
             self.optimizer.zero_grad()
+            if self.consec_nan_skips >= 10 or self._epoch_nan_skips >= 50:
+                raise RuntimeError(f"[Watchdog] Too many non-finite losses (consec={self.consec_nan_skips}, epoch={self._epoch_nan_skips})")
             return
         loss.backward()
         if self.cfg['TRAIN'].get("CLIP_GRAD", None) is not None:
@@ -236,9 +342,16 @@ class Trainer:
 
         if torch.isfinite(grad_norm):
             self.optimizer.step()
+            self.consec_nan_skips = 0
+            self._epoch_losses.append(float(loss.item()))
+            self._epoch_max_grad = max(self._epoch_max_grad, float(grad_norm.item()))
         else:
-            logger.warning(f"Non-finite grad_norm at e:{self.epoch}[{self.iter}], skipping step")
+            self._epoch_nan_skips += 1
+            self.consec_nan_skips += 1
+            logger.warning(f"Non-finite grad_norm at e:{self.epoch}[{self.iter}], skipping step (consec={self.consec_nan_skips})")
             self.optimizer.zero_grad()
+            if self.consec_nan_skips >= 10 or self._epoch_nan_skips >= 50:
+                raise RuntimeError(f"[Watchdog] Too many non-finite grads (consec={self.consec_nan_skips}, epoch={self._epoch_nan_skips})")
         
         cur_time = time.time()
         if self.rank == 0 and self.iter % 10 == 0:
@@ -292,12 +405,15 @@ class Trainer:
         return model
 
          
-    def save_ckpt(self):
+    def save_ckpt(self, save_best: bool = False):
 
         if self.rank == 0:
             logger.info("Dump model begin...")
             model = self.model
             model_to_save = model.module if hasattr(model, "module") else model
+
+            if not self._check_model_weights_finite(model_to_save):
+                raise RuntimeError("[Watchdog] Refusing to save checkpoint with non-finite weights!")
 
             checkpoint = {
                 "epoch": self.epoch + 1,
@@ -312,6 +428,11 @@ class Trainer:
                 self.log_model_dir, "latest")
             with open(latest_ckp_path, 'wb') as fobj:
                 torch.save(checkpoint, fobj)
+
+            if save_best:
+                best_ckp_path = os.path.join(self.log_model_dir, "best")
+                with open(best_ckp_path, 'wb') as fobj:
+                    torch.save(checkpoint, fobj)
 
             if (self.epoch + 1) % self.dump_epoch_interval == 0:
                 ckp_path = os.path.join(self.log_model_dir, f"epoch_{self.epoch + 1}")
