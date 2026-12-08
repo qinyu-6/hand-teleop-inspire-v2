@@ -126,8 +126,13 @@ def _build_offline_adapter(colors: list[np.ndarray], depths: list[np.ndarray]) -
     adapter._calib_start_time = None
     adapter._calib_lengths = []
     adapter._calib_bends = []
+    adapter._calib_handedness_list = []
+    adapter._calib_mcp_signs = []
     adapter._base_lengths = None
     adapter._base_bends = None
+    adapter._calib_handedness = None
+    adapter._calib_mcp_sign = None
+    adapter._chiral_hold_count = 0
     adapter._world_scale = 1.0
     adapter._world_ema = None
     adapter._base_chain_segs = None

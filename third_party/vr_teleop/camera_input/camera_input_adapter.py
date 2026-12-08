@@ -62,6 +62,8 @@ _BEND_CHAINS = {
 }
 _BEND_EMA_ALPHA = 0.35
 _WORLD_EMA_ALPHA = 0.55
+_MIN_HANDEDNESS_SCORE = 0.78
+_MAX_CHIRAL_HOLD_FRAMES = 25
 
 # Per-finger open-extension guard plateaus: ring/pinky allow slight tendon-coupling dip.
 _EXT_BEND_PLATEAU = {
@@ -131,9 +133,14 @@ class CameraInputAdapter:
         self._calib_start_time = None
         self._calib_lengths = []
         self._calib_bends = []
+        self._calib_handedness_list = []
+        self._calib_mcp_signs = []
 
         self._base_lengths = None
         self._base_bends = None
+        self._calib_handedness = None
+        self._calib_mcp_sign = None
+        self._chiral_hold_count = 0
         self._world_scale = 1.0
         self._world_ema = None
         self._base_chain_segs = None
@@ -326,14 +333,24 @@ class CameraInputAdapter:
                 current_bends = [self._finger_bend_3d(world_landmarks, _BEND_CHAINS[n]) for n in _FINGER_ORDER]
                 self._calib_lengths.append(current_lengths)
                 self._calib_bends.append(current_bends)
+                if results.multi_handedness:
+                    self._calib_handedness_list.append(results.multi_handedness[0].classification[0].label)
+                dx_mcp = float(raw_landmarks[17, 0] - raw_landmarks[5, 0])
+                self._calib_mcp_signs.append(1 if dx_mcp >= 0 else -1)
             else:
                 if len(self._calib_lengths) > 0:
                     self._base_lengths = np.percentile(np.array(self._calib_lengths), 90, axis=0)
                     bends_p25 = np.percentile(np.array(self._calib_bends), 25, axis=0)
                     self._base_bends = {n: float(bends_p25[i]) for i, n in enumerate(_FINGER_ORDER)}
                     self._world_scale = float(np.clip(0.170 / max(float(self._base_lengths[2]), 1e-4), 0.90, 1.35))
+                    if self._calib_handedness_list:
+                        self._calib_handedness = max(
+                            set(self._calib_handedness_list), key=self._calib_handedness_list.count
+                        )
+                    if self._calib_mcp_signs:
+                        self._calib_mcp_sign = 1 if sum(self._calib_mcp_signs) >= 0 else -1
                     print("[Calibration Success] Base 3D wrist->tip lengths (m):", np.round(self._base_lengths, 4),
-                          f"scale={self._world_scale:.2f}")
+                          f"scale={self._world_scale:.2f} handed={self._calib_handedness} mcp_sign={self._calib_mcp_sign}")
                     print("[Calibration Success] Base 3D open bends (rad):",
                           {n: round(self._base_bends[n], 2) for n in _FINGER_ORDER})
                 else:
@@ -343,6 +360,31 @@ class CameraInputAdapter:
                 cv2.imshow("Camera Input", vis)
                 if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
             return False
+
+        # Guard against transient MediaPipe handedness/chiral flips when dorsal hand is angled.
+        handed_label = None
+        handed_score = 1.0
+        if results.multi_handedness:
+            cls = results.multi_handedness[0].classification[0]
+            handed_label = cls.label
+            handed_score = float(cls.score)
+        dx_mcp = float(raw_landmarks[17, 0] - raw_landmarks[5, 0])
+        mcp_sign = 1 if dx_mcp >= 0 else -1
+        chiral_mismatch = (
+            (self._calib_handedness is not None and handed_label != self._calib_handedness)
+            or (handed_score < _MIN_HANDEDNESS_SCORE)
+            or (self._calib_mcp_sign is not None and abs(dx_mcp) > 0.02 and mcp_sign != self._calib_mcp_sign)
+        )
+        if chiral_mismatch and self._world_ema is not None and self._chiral_hold_count < _MAX_CHIRAL_HOLD_FRAMES:
+            self._chiral_hold_count += 1
+            if SHOW_DEBUG_VIEW:
+                self._mp_draw.draw_landmarks(vis, lm, self._mp_hands.HAND_CONNECTIONS)
+                cv2.putText(vis, f"HOLD (CHIRAL_FLIP {self._chiral_hold_count})", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 140, 255), 2)
+                cv2.imshow("Camera Input", vis)
+                if cv2.waitKey(1) & 0xFF == ord('q'): raise KeyboardInterrupt
+            return True
+        self._chiral_hold_count = 0
 
         swapped = self._swap_thumb_pinky_if_needed(raw_landmarks, w, h)
         if swapped:
