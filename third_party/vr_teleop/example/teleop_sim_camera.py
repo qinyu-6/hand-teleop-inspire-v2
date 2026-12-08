@@ -32,13 +32,13 @@ from camera_input_adapter import CameraInputAdapter
 
 _SCENE_DIR = Path(__file__).resolve().parent / "scene"
 
-# 12 维 qpos 中前 8 维为四指（每指 2 维），后 4 维为拇指。
-# 单指通道映射尚未确认，这里只做“矛盾诊断”，不改输出。
+# HandRetargeter 12 维 qpos 顺序（源自 URDF dof_joint_names）：
+# index(0:2), middle(2:4), pinky(4:6), ring(6:8), thumb(8:12)。
 FINGER_QPOS_SLICES = {
     "index":  (0, 1),
     "middle": (2, 3),
-    "ring":   (4, 5),
-    "pinky":  (6, 7),
+    "pinky":  (4, 5),
+    "ring":   (6, 7),
     "thumb":  (8, 9, 10, 11),
 }
 
@@ -198,6 +198,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
 
     home_qpos = config["home_qpos"]
     data.qpos[:len(home_qpos)] = home_qpos
+    data.ctrl[:len(home_qpos)] = home_qpos
     mujoco.mj_forward(model, data)
 
     site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, config["site_name"])

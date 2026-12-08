@@ -42,8 +42,8 @@ _NUM_HAND_ACTUATORS = 12
 _FINGER_QPOS_SLICES = {
     "index": (0, 1),
     "middle": (2, 3),
-    "ring": (4, 5),
-    "pinky": (6, 7),
+    "pinky": (4, 5),
+    "ring": (6, 7),
     "thumb": (8, 9, 10, 11),
 }
 _CURLED_QPOS_TH = 0.2
@@ -175,7 +175,7 @@ def _render_side_by_side(
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
     if qpos is not None:
         line1 = f"I:{np.round(qpos[0:2],2)} M:{np.round(qpos[2:4],2)}"
-        line2 = f"R:{np.round(qpos[4:6],2)} P:{np.round(qpos[6:8],2)}"
+        line2 = f"P:{np.round(qpos[4:6],2)} R:{np.round(qpos[6:8],2)}"
         line3 = f"T:{np.round(qpos[8:12],2)}"
         for row, txt in enumerate((line1, line2, line3)):
             cv2.putText(sim_resized, txt, (10, 52 + row * 20),
@@ -211,11 +211,13 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
     model = mujoco.MjModel.from_xml_path(str(_SCENE_XML.resolve()))
     data = mujoco.MjData(model)
     data.qpos[: len(_HOME_QPOS)] = _HOME_QPOS
+    data.ctrl[: len(_HOME_QPOS)] = _HOME_QPOS
     mujoco.mj_forward(model, data)
 
+    palm_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "palm")
     cam = mujoco.MjvCamera()
-    cam.lookat[:] = [0.54, 0.01, 0.32]
-    cam.distance = 0.35
+    cam.lookat[:] = data.xpos[palm_id] + np.array([0.05, 0.0, 0.0]) if palm_id != -1 else [0.45, 0.0, 0.28]
+    cam.distance = 0.32
     cam.azimuth = 140.0
     cam.elevation = -25.0
     renderer = mujoco.Renderer(model, height=480, width=480)
@@ -283,6 +285,8 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
 
             save_this = (idx % sample_every == 0) or bool(contradictions)
             if save_this:
+                if palm_id != -1:
+                    cam.lookat[:] = data.xpos[palm_id] + np.array([0.05, 0.0, 0.0])
                 renderer.update_scene(data, camera=cam)
                 sim_rgb = renderer.render()
                 combined = _render_side_by_side(vis_cam, sim_rgb, idx, latest_qpos, contradictions)
