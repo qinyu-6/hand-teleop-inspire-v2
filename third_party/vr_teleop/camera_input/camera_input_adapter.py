@@ -148,6 +148,9 @@ class CameraInputAdapter:
         self._ext_alphas = {n: 0.0 for n in FINGER_CHAINS}
         self._out_len_state = dict(self._len_state)
         self._out_ext_alphas = dict(self._ext_alphas)
+        self._single4_latch = False
+        self._s4_lp_ema = None
+        self._s4_frac_ema = None
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -293,6 +296,9 @@ class CameraInputAdapter:
         if not results.multi_hand_landmarks:
             self._latest_wrist_pos_m = None
             self._world_ema = None
+            self._single4_latch = False
+            self._s4_lp_ema = None
+            self._s4_frac_ema = None
             if SHOW_DEBUG_VIEW:
                 cv2.putText(vis, "NO HAND", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
                 cv2.imshow("Camera Input", vis)
@@ -379,17 +385,35 @@ class CameraInputAdapter:
                     out_alphas["middle"] = 0.0
                     out_state["middle"] = 0
 
-            # Targeted single-4 (ring only) disambiguation & straightening:
+            # Targeted single-4 (ring only) disambiguation & straightening with Schmitt-trigger hysteresis:
             # Dorsal tracking can shift an isolated extended ring onto middle ([0,1,0,0]) with positive
-            # knuckle-axis tip12 lateral offset, or leave ring slightly below 0.86 due to tendon pull.
+            # knuckle-axis tip12 offset / fraction, or leave ring slightly below 0.86 due to tendon pull.
+            # Latch prevents 3 <-> 4 flicker when head-on lateral projection fluctuates near 0.
             palm2d = max(float(np.linalg.norm(raw_landmarks[9, :2] - raw_landmarks[0, :2])), 1e-4)
             lat_vec = raw_landmarks[17, :2] - raw_landmarks[5, :2]
             lat_span = float(np.linalg.norm(lat_vec))
-            lat_proj = (
-                float(np.dot(raw_landmarks[12, :2] - raw_landmarks[9, :2], lat_vec / lat_span)) / palm2d
-                if lat_span >= 1e-5
-                else 0.0
-            )
+            if lat_span >= 1e-5:
+                lat_u = lat_vec / lat_span
+                lat_proj = float(np.dot(raw_landmarks[12, :2] - raw_landmarks[9, :2], lat_u)) / palm2d
+                tip12_frac = float(np.dot(raw_landmarks[12, :2] - raw_landmarks[5, :2], lat_u)) / lat_span
+            else:
+                lat_proj, tip12_frac = 0.0, 0.0
+
+            prev_lp = getattr(self, "_s4_lp_ema", None)
+            prev_fr = getattr(self, "_s4_frac_ema", None)
+            lp_ema = lat_proj if prev_lp is None else (0.5 * lat_proj + 0.5 * prev_lp)
+            fr_ema = tip12_frac if prev_fr is None else (0.5 * tip12_frac + 0.5 * prev_fr)
+            self._s4_lp_ema = lp_ema
+            self._s4_frac_ema = fr_ema
+
+            s4_latch = getattr(self, "_single4_latch", False)
+            if out_state["index"] == 1 or out_state["pinky"] == 1 or ema_dict["index"] >= 0.72 or ema_dict["pinky"] >= 0.74:
+                s4_latch = False
+            elif out_state["middle"] == 0 and out_state["ring"] == 0 and ema_dict["middle"] < 0.80 and ema_dict["ring"] < 0.74:
+                s4_latch = False
+            elif s4_latch and lp_ema < -0.05 and fr_ema < 0.30:
+                s4_latch = False
+
             if (
                 out_state["index"] == 0
                 and out_state["middle"] == 1
@@ -397,21 +421,25 @@ class CameraInputAdapter:
                 and out_state["pinky"] == 0
                 and ema_dict["index"] < 0.68
                 and ema_dict["pinky"] < 0.72
-                and ema_dict["ring"] >= 0.58
-                and lat_proj >= 0.04
             ):
-                world_landmarks[[9, 10, 11, 12, 13, 14, 15, 16]] = world_landmarks[
-                    [13, 14, 15, 16, 9, 10, 11, 12]
-                ]
-                out_state["middle"], out_state["ring"] = 0, 1
-                out_alphas["middle"], out_alphas["ring"] = (
-                    out_alphas["ring"],
-                    out_alphas["middle"],
+                enter_4 = (
+                    (ema_dict["ring"] >= 0.58 and lat_proj >= 0.03)
+                    or (ema_dict["ring"] >= 0.56 and lp_ema >= 0.015 and fr_ema >= 0.36)
                 )
-                out_alphas["ring"] = max(
-                    out_alphas["ring"],
-                    float(np.clip((ema_dict["middle"] - 0.86) / 0.10, 0.0, 1.0)),
-                )
+                if s4_latch or enter_4:
+                    s4_latch = True
+                    world_landmarks[[9, 10, 11, 12, 13, 14, 15, 16]] = world_landmarks[
+                        [13, 14, 15, 16, 9, 10, 11, 12]
+                    ]
+                    out_state["middle"], out_state["ring"] = 0, 1
+                    out_alphas["middle"], out_alphas["ring"] = (
+                        out_alphas["ring"],
+                        out_alphas["middle"],
+                    )
+                    out_alphas["ring"] = max(
+                        out_alphas["ring"],
+                        float(np.clip((ema_dict["middle"] - 0.86) / 0.10, 0.0, 1.0)),
+                    )
             elif (
                 out_state["index"] == 0
                 and out_state["middle"] == 0
@@ -421,6 +449,7 @@ class CameraInputAdapter:
                 and ema_dict["pinky"] < 0.72
                 and (out_state["ring"] == 1 or ema_dict["ring"] >= 0.78)
             ):
+                s4_latch = True
                 out_state["ring"] = 1
                 ex_bend_r = (
                     max(0.0, self._bend_ema["ring"] - self._base_bends["ring"])
@@ -430,6 +459,8 @@ class CameraInputAdapter:
                 lone_len = float(np.clip((ema_dict["ring"] - 0.74) / (0.83 - 0.74), 0.0, 1.0))
                 lone_bend = float(np.clip(1.0 - (ex_bend_r - 0.72) / 0.45, 0.0, 1.0))
                 out_alphas["ring"] = max(out_alphas["ring"], lone_len * lone_bend)
+
+            self._single4_latch = s4_latch
 
             state_dict = out_state
 
