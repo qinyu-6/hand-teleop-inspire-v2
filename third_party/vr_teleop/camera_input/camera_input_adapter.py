@@ -146,6 +146,8 @@ class CameraInputAdapter:
         self._bend_ema = {n: None for n in FINGER_CHAINS}
         self._len_state = {n: 1 for n in FINGER_CHAINS}
         self._ext_alphas = {n: 0.0 for n in FINGER_CHAINS}
+        self._out_len_state = dict(self._len_state)
+        self._out_ext_alphas = dict(self._ext_alphas)
 
     def _sample_depth_median(self, depth_mm, cx, cy, radius=SAMPLE_RADIUS):
         h, w = depth_mm.shape
@@ -355,25 +357,84 @@ class CameraInputAdapter:
         world_landmarks = self._world_ema.copy()
 
         ema_dict, state_dict = self._update_len_states(world_landmarks)
+        out_state = dict(state_dict) if state_dict is not None else dict(self._len_state)
+        out_alphas = dict(self._ext_alphas)
 
-        # Targeted 4,5 (ring+pinky) disambiguation when index is curled and pinky is extended:
-        # 1) [0,1,0,1] occurs when dorsal occlusion shifts ring(13..16) onto middle(9..12).
-        # 2) [0,1,1,1] with marginal middle (<0.96) occurs when 4,5 leaks partial extension to 3.
-        if ema_dict is not None and state_dict["index"] == 0 and state_dict["pinky"] == 1:
-            if state_dict["middle"] == 1 and state_dict["ring"] == 0:
+        if ema_dict is not None and state_dict is not None:
+            # Targeted 4,5 (ring+pinky) disambiguation when index is curled and pinky is extended:
+            # 1) [0,1,0,1] occurs when dorsal occlusion shifts ring(13..16) onto middle(9..12).
+            # 2) [0,1,1,1] with marginal middle (<0.96) occurs when 4,5 leaks partial extension to 3.
+            # Keep self._len_state / self._ext_alphas unswapped so frame-to-frame EMAs do not ping-pong to 0.5.
+            if out_state["index"] == 0 and out_state["pinky"] == 1:
+                if out_state["middle"] == 1 and out_state["ring"] == 0:
+                    world_landmarks[[9, 10, 11, 12, 13, 14, 15, 16]] = world_landmarks[
+                        [13, 14, 15, 16, 9, 10, 11, 12]
+                    ]
+                    out_state["middle"], out_state["ring"] = 0, 1
+                    out_alphas["middle"], out_alphas["ring"] = (
+                        out_alphas["ring"],
+                        out_alphas["middle"],
+                    )
+                elif out_state["middle"] == 1 and out_state["ring"] == 1 and ema_dict["middle"] < 0.96:
+                    out_alphas["middle"] = 0.0
+                    out_state["middle"] = 0
+
+            # Targeted single-4 (ring only) disambiguation & straightening:
+            # Dorsal tracking can shift an isolated extended ring onto middle ([0,1,0,0]) with positive
+            # knuckle-axis tip12 lateral offset, or leave ring slightly below 0.86 due to tendon pull.
+            palm2d = max(float(np.linalg.norm(raw_landmarks[9, :2] - raw_landmarks[0, :2])), 1e-4)
+            lat_vec = raw_landmarks[17, :2] - raw_landmarks[5, :2]
+            lat_span = float(np.linalg.norm(lat_vec))
+            lat_proj = (
+                float(np.dot(raw_landmarks[12, :2] - raw_landmarks[9, :2], lat_vec / lat_span)) / palm2d
+                if lat_span >= 1e-5
+                else 0.0
+            )
+            if (
+                out_state["index"] == 0
+                and out_state["middle"] == 1
+                and out_state["ring"] == 0
+                and out_state["pinky"] == 0
+                and ema_dict["index"] < 0.68
+                and ema_dict["pinky"] < 0.72
+                and ema_dict["ring"] >= 0.58
+                and lat_proj >= 0.04
+            ):
                 world_landmarks[[9, 10, 11, 12, 13, 14, 15, 16]] = world_landmarks[
                     [13, 14, 15, 16, 9, 10, 11, 12]
                 ]
-                self._len_state["middle"], self._len_state["ring"] = 0, 1
-                self._ext_alphas["middle"], self._ext_alphas["ring"] = (
-                    self._ext_alphas["ring"],
-                    self._ext_alphas["middle"],
+                out_state["middle"], out_state["ring"] = 0, 1
+                out_alphas["middle"], out_alphas["ring"] = (
+                    out_alphas["ring"],
+                    out_alphas["middle"],
                 )
-                state_dict = dict(self._len_state)
-            elif state_dict["middle"] == 1 and state_dict["ring"] == 1 and ema_dict["middle"] < 0.96:
-                self._ext_alphas["middle"] = 0.0
-                self._len_state["middle"] = 0
-                state_dict = dict(self._len_state)
+                out_alphas["ring"] = max(
+                    out_alphas["ring"],
+                    float(np.clip((ema_dict["middle"] - 0.86) / 0.10, 0.0, 1.0)),
+                )
+            elif (
+                out_state["index"] == 0
+                and out_state["middle"] == 0
+                and out_state["pinky"] == 0
+                and ema_dict["index"] < 0.68
+                and ema_dict["middle"] < 0.72
+                and ema_dict["pinky"] < 0.72
+                and (out_state["ring"] == 1 or ema_dict["ring"] >= 0.78)
+            ):
+                out_state["ring"] = 1
+                ex_bend_r = (
+                    max(0.0, self._bend_ema["ring"] - self._base_bends["ring"])
+                    if self._base_bends is not None and self._bend_ema["ring"] is not None
+                    else 0.0
+                )
+                lone_len = float(np.clip((ema_dict["ring"] - 0.74) / (0.83 - 0.74), 0.0, 1.0))
+                lone_bend = float(np.clip(1.0 - (ex_bend_r - 0.72) / 0.45, 0.0, 1.0))
+                out_alphas["ring"] = max(out_alphas["ring"], lone_len * lone_bend)
+
+            state_dict = out_state
+
+        self._out_len_state = out_state
+        self._out_ext_alphas = out_alphas
 
         if ema_dict is not None:
             if self._frame_count % 5 == 0:
@@ -506,10 +567,10 @@ class CameraInputAdapter:
         return self._latest_index_flexion
 
     def get_finger_states(self, side="right"):
-        return dict(self._len_state)
+        return dict(getattr(self, "_out_len_state", self._len_state))
 
     def get_finger_extension_alphas(self, side="right"):
-        return dict(self._ext_alphas)
+        return dict(getattr(self, "_out_ext_alphas", self._ext_alphas))
 
     def stop(self):
         self._cap.release()
