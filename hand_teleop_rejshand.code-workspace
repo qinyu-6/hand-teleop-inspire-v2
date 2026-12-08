@@ -1,8 +1,23 @@
 {
 	"folders": [
 		{
+			"name": "hand_teleop_rejshand",
 			"path": "."
 		}
 	],
-	"settings": {}
+	"settings": {
+		"files.watcherExclude": {
+			"**/datasets/**": true,
+			"**/train_log/**": true,
+			"**/weights/**": true,
+			"**/outputs/**": true,
+			"**/__pycache__/**": true
+		},
+		"search.exclude": {
+			"**/datasets": true,
+			"**/train_log": true,
+			"**/weights": true,
+			"**/outputs": true
+		}
+	}
 }
