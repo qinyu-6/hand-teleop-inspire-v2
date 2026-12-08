@@ -45,6 +45,7 @@ def record_clip(
     out_dir: Path,
     camera_id: int,
     seconds: float,
+    delay_seconds: float,
     auto_start: bool,
     use_depth: bool,
     redist_path: Path,
@@ -63,6 +64,8 @@ def record_clip(
         raise RuntimeError(f"Failed to open camera device {camera_id}")
 
     recording = auto_start
+    counting_down = False
+    countdown_start = 0.0
     rec_start = time.time() if auto_start else 0.0
     frame_idx = 0
     timestamps: list[float] = []
@@ -84,17 +87,45 @@ def record_clip(
             vis = color.copy()
             now = time.time()
 
-            if not recording:
+            if counting_down:
+                rem = delay_seconds - (now - countdown_start)
+                if rem <= 0.0:
+                    counting_down = False
+                    recording = True
+                    rec_start = now
+                else:
+                    sec_int = int(np.ceil(rem))
+                    cv2.putText(
+                        vis,
+                        f"GET READY: {rem:.1f}s (Place hand in center)",
+                        (12, 32),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65,
+                        (0, 165, 255),
+                        2,
+                    )
+                    h, w = vis.shape[:2]
+                    cv2.putText(
+                        vis,
+                        str(sec_int),
+                        (w // 2 - 28, h // 2 + 28),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        3.0,
+                        (0, 165, 255),
+                        6,
+                    )
+
+            if not recording and not counting_down:
                 cv2.putText(
                     vis,
-                    "Ready: SPACE=Start Recording  Q=Quit",
+                    f"Ready: SPACE=Start ({delay_seconds:.0f}s countdown)  Q=Quit",
                     (12, 32),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
+                    0.6,
                     (0, 255, 255),
                     2,
                 )
-            else:
+            elif recording:
                 elapsed = now - rec_start
                 cv2.imwrite(str(out_dir / f"color_{frame_idx:05d}.png"), color)
                 np.save(str(out_dir / f"depth_{frame_idx:05d}.npy"), depth)
@@ -119,10 +150,14 @@ def record_clip(
             if key == ord("q"):
                 break
             if key == ord(" "):
-                if not recording:
-                    recording = True
-                    rec_start = time.time()
-                else:
+                if not recording and not counting_down:
+                    if delay_seconds > 0.0:
+                        counting_down = True
+                        countdown_start = time.time()
+                    else:
+                        recording = True
+                        rec_start = time.time()
+                elif recording:
                     break
     finally:
         cap.release()
@@ -147,6 +182,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Record hand clip for vr_teleop offline evaluation")
     parser.add_argument("--camera-id", type=int, default=2)
     parser.add_argument("--seconds", type=float, default=12.0)
+    parser.add_argument("--delay", type=float, default=5.0, help="Countdown seconds after pressing SPACE")
     parser.add_argument("--auto-start", action="store_true")
     parser.add_argument("--no-depth", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=_PROJECT_ROOT / "outputs" / "recorded_clip")
@@ -156,6 +192,7 @@ def main() -> int:
         out_dir=args.out_dir.expanduser().resolve(),
         camera_id=args.camera_id,
         seconds=args.seconds,
+        delay_seconds=max(0.0, args.delay),
         auto_start=args.auto_start,
         use_depth=not args.no_depth,
         redist_path=_DEFAULT_REDIST,
