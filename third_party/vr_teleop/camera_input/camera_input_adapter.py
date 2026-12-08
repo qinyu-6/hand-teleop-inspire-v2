@@ -82,7 +82,7 @@ _EXT_LEN_RANGE = {
     "thumb":  (0.84, 0.95),
     "index":  (0.82, 0.94),
     "middle": (0.84, 0.94),
-    "ring":   (0.78, 0.89),
+    "ring":   (0.76, 0.87),
     "pinky":  (0.78, 0.89),
 }
 
@@ -355,6 +355,25 @@ class CameraInputAdapter:
         world_landmarks = self._world_ema.copy()
 
         ema_dict, state_dict = self._update_len_states(world_landmarks)
+
+        # Targeted 4,5 (ring+pinky) disambiguation when index is curled and pinky is extended:
+        # 1) [0,1,0,1] occurs when dorsal occlusion shifts ring(13..16) onto middle(9..12).
+        # 2) [0,1,1,1] with marginal middle (<0.96) occurs when 4,5 leaks partial extension to 3.
+        if ema_dict is not None and state_dict["index"] == 0 and state_dict["pinky"] == 1:
+            if state_dict["middle"] == 1 and state_dict["ring"] == 0:
+                world_landmarks[[9, 10, 11, 12, 13, 14, 15, 16]] = world_landmarks[
+                    [13, 14, 15, 16, 9, 10, 11, 12]
+                ]
+                self._len_state["middle"], self._len_state["ring"] = 0, 1
+                self._ext_alphas["middle"], self._ext_alphas["ring"] = (
+                    self._ext_alphas["ring"],
+                    self._ext_alphas["middle"],
+                )
+                state_dict = dict(self._len_state)
+            elif state_dict["middle"] == 1 and state_dict["ring"] == 1 and ema_dict["middle"] < 0.96:
+                self._ext_alphas["middle"] = 0.0
+                self._len_state["middle"] = 0
+                state_dict = dict(self._len_state)
 
         if ema_dict is not None:
             if self._frame_count % 5 == 0:
