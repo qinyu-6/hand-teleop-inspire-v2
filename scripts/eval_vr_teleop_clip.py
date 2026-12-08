@@ -107,7 +107,7 @@ def _build_offline_adapter(colors: list[np.ndarray], depths: list[np.ndarray]) -
         max_num_hands=1,
         model_complexity=1,
         min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
+        min_tracking_confidence=0.7,
     )
     adapter._mp_draw = mp.solutions.drawing_utils
     adapter._z_history = cia.deque(maxlen=cia.Z_HISTORY_LEN)
@@ -129,6 +129,7 @@ def _build_offline_adapter(colors: list[np.ndarray], depths: list[np.ndarray]) -
     adapter._base_lengths = None
     adapter._base_bends = None
     adapter._world_scale = 1.0
+    adapter._world_ema = None
     adapter._base_chain_segs = None
     adapter._frame_count = 0
     adapter._last_fps_time = time.time()

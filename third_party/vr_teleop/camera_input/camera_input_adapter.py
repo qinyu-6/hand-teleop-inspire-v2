@@ -61,6 +61,30 @@ _BEND_CHAINS = {
     "pinky":  (0, 17, 18, 19, 20),
 }
 _BEND_EMA_ALPHA = 0.35
+_WORLD_EMA_ALPHA = 0.55
+
+# Per-finger open-extension guard plateaus: ring/pinky allow slight tendon-coupling dip.
+_EXT_BEND_PLATEAU = {
+    "thumb":  0.22,
+    "index":  0.25,
+    "middle": 0.22,
+    "ring":   0.38,
+    "pinky":  0.38,
+}
+_EXT_BEND_SPAN = {
+    "thumb":  0.50,
+    "index":  0.55,
+    "middle": 0.48,
+    "ring":   0.50,
+    "pinky":  0.50,
+}
+_EXT_LEN_RANGE = {
+    "thumb":  (0.84, 0.95),
+    "index":  (0.82, 0.94),
+    "middle": (0.84, 0.94),
+    "ring":   (0.78, 0.89),
+    "pinky":  (0.78, 0.89),
+}
 
 
 class CameraInputAdapter:
@@ -84,7 +108,7 @@ class CameraInputAdapter:
             max_num_hands=1,
             model_complexity=1,
             min_detection_confidence=0.5, 
-            min_tracking_confidence=0.5,
+            min_tracking_confidence=0.7,
         )
         self._mp_draw = mp.solutions.drawing_utils
 
@@ -111,6 +135,7 @@ class CameraInputAdapter:
         self._base_lengths = None
         self._base_bends = None
         self._world_scale = 1.0
+        self._world_ema = None
         self._base_chain_segs = None
         self._frame_count = 0
         self._last_fps_time = time.time()
@@ -161,6 +186,10 @@ class CameraInputAdapter:
         ip_thumb  = lm[3, :2]
         tip_pinky = lm[20, :2]
         dip_pinky = lm[19, :2]
+
+        # Do not swap when both thumb and pinky are curled close together under the palm.
+        if self._px_dist(tip_thumb, tip_pinky, w, h) <= 45.0:
+            return False
 
         d_4_3   = self._px_dist(tip_thumb, ip_thumb, w, h)
         d_4_19  = self._px_dist(tip_thumb, dip_pinky, w, h)
@@ -215,7 +244,7 @@ class CameraInputAdapter:
 
             if ema < LEN_CURLED_TH[name]:
                 self._len_state[name] = 0
-            elif ema > LEN_STRAIGHT_TH[name]:
+            elif ema > (0.91 if name == "middle" and self._len_state["index"] == 0 else LEN_STRAIGHT_TH[name]):
                 self._len_state[name] = 1
 
             bend = self._finger_bend_3d(world_landmarks, _BEND_CHAINS[name])
@@ -225,9 +254,15 @@ class CameraInputAdapter:
 
             if self._base_bends is not None:
                 ex_bend = max(0.0, bend_ema - self._base_bends[name])
-                s_bend = float(np.clip(1.0 - (ex_bend - 0.25) / 0.55, 0.0, 1.0))
-                s_len = float(np.clip((ema - 0.82) / 0.13, 0.0, 1.0))
-                self._ext_alphas[name] = s_bend * s_len
+                plateau = _EXT_BEND_PLATEAU[name]
+                span = _EXT_BEND_SPAN[name]
+                len_lo, len_hi = _EXT_LEN_RANGE[name]
+                s_bend = float(np.clip(1.0 - (ex_bend - plateau) / span, 0.0, 1.0))
+                s_len = float(np.clip((ema - len_lo) / (len_hi - len_lo), 0.0, 1.0))
+                raw_alpha = s_bend * s_len
+                if name == "middle" and self._len_state["index"] == 0 and self._len_state["middle"] == 0:
+                    raw_alpha *= 0.25
+                self._ext_alphas[name] = 0.5 * raw_alpha + 0.5 * self._ext_alphas[name]
             else:
                 self._ext_alphas[name] = 0.0
         return dict(self._len_ema), dict(self._len_state)
@@ -255,6 +290,7 @@ class CameraInputAdapter:
 
         if not results.multi_hand_landmarks:
             self._latest_wrist_pos_m = None
+            self._world_ema = None
             if SHOW_DEBUG_VIEW:
                 cv2.putText(vis, "NO HAND", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
                 cv2.imshow("Camera Input", vis)
@@ -311,6 +347,12 @@ class CameraInputAdapter:
         swapped = self._swap_thumb_pinky_if_needed(raw_landmarks, w, h)
         if swapped:
             world_landmarks[[4, 20]] = world_landmarks[[20, 4]]
+
+        if self._world_ema is None:
+            self._world_ema = world_landmarks.copy()
+        else:
+            self._world_ema = _WORLD_EMA_ALPHA * world_landmarks + (1.0 - _WORLD_EMA_ALPHA) * self._world_ema
+        world_landmarks = self._world_ema.copy()
 
         ema_dict, state_dict = self._update_len_states(world_landmarks)
 
