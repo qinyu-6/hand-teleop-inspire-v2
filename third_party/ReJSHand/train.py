@@ -221,18 +221,24 @@ class Trainer:
         tdata = time.time() - iter_start_time
         
         self.optimizer.zero_grad()
-        with torch.autocast(device_type='cuda', dtype=torch.float16):
+        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
             losses = self.model(image, batch_data)
             loss = losses['total_loss']
-        self.grad_scaler.scale(loss).backward()
+        if not torch.isfinite(loss):
+            logger.warning(f"Non-finite loss at e:{self.epoch}[{self.iter}], skipping step")
+            self.optimizer.zero_grad()
+            return
+        loss.backward()
         if self.cfg['TRAIN'].get("CLIP_GRAD", None) is not None:
-            self.grad_scaler.unscale_(self.optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg['TRAIN']['CLIP_GRAD']['MAX_NORM'])
         else:
-            grad_norm = 0.0
+            grad_norm = torch.tensor(0.0)
 
-        self.grad_scaler.step(self.optimizer)
-        self.grad_scaler.update()
+        if torch.isfinite(grad_norm):
+            self.optimizer.step()
+        else:
+            logger.warning(f"Non-finite grad_norm at e:{self.epoch}[{self.iter}], skipping step")
+            self.optimizer.zero_grad()
         
         cur_time = time.time()
         if self.rank == 0 and self.iter % 10 == 0:
