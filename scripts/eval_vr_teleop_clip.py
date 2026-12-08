@@ -32,7 +32,10 @@ for _p in (_VR_TELEOP_DIR, _ANYDEX_DIR, _CAMERA_DIR):
         sys.path.insert(0, str(_p))
 
 import camera_input_adapter as cia  # noqa: E402
-from util.hand_retarget import HandRetargeter, default_inspire_config_path  # noqa: E402
+from util.hand_retarget import (  # noqa: E402
+    HandRetargeter,
+    default_mediapipe_inspire_config_path,
+)
 
 _SCENE_XML = _VR_TELEOP_DIR / "example" / "scene" / "scene_rm65_inspire.xml"
 _HOME_QPOS = np.array([0.0, -0.522, -1.81, 0.0099, 0.782, 0.0], dtype=np.float64)
@@ -222,7 +225,7 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
     cam.elevation = -25.0
     renderer = mujoco.Renderer(model, height=480, width=480)
 
-    cfg = str(config_path) if config_path else str(default_inspire_config_path())
+    cfg = str(config_path) if config_path else str(default_mediapipe_inspire_config_path())
     retargeter = HandRetargeter(cfg, "right")
     adapter = _build_offline_adapter(colors, depths)
 

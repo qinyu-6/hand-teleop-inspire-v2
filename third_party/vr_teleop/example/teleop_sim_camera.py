@@ -26,7 +26,10 @@ from mujoco import viewer
 from util.ik import solve_pose_ik
 from util.quaternion import matrix_to_quaternion
 from util.wrist_tracker import WristTracker
-from util.hand_retarget import HandRetargeter, default_inspire_config_path
+from util.hand_retarget import (
+    HandRetargeter,
+    default_mediapipe_inspire_config_path,
+)
 
 from camera_input_adapter import CameraInputAdapter
 
@@ -209,7 +212,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     base_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, config["base_body_name"])
     base_xmat = data.xmat[base_body_id].reshape(3, 3).copy() if base_body_id != -1 else None
 
-    inspire_cfg = str(default_inspire_config_path())
+    inspire_cfg = args.hand_config or str(default_mediapipe_inspire_config_path())
     hand_retargeter = HandRetargeter(inspire_cfg, "right")
 
     camera_input = CameraInputAdapter()
@@ -288,6 +291,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--robot", default="rm65_inspire")
     parser.add_argument("--position-scale", type=float, default=1.5)
+    parser.add_argument("--hand-config", default=None)
     parser.add_argument("--headless-monitor", action="store_true")
     parser.add_argument("--seconds", type=float, default=8.0)
     parser.add_argument("--sample-every", type=int, default=8)

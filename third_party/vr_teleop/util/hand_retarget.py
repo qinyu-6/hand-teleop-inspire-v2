@@ -47,6 +47,16 @@ def default_inspire_config_path() -> Path:
     )
 
 
+def default_mediapipe_inspire_config_path() -> Path:
+    """Return default path to MediaPipe Inspire Hand retarget config."""
+    return (
+        Path(__file__).resolve().parent.parent
+        / "config"
+        / "mediapipe"
+        / "mediapipe_inspire_hand.yaml"
+    )
+
+
 def default_pico4_config_path(hand_type: str = "wuji", side: str = "right") -> Path:
     """Return default Pico4 retarget config for supported dexterous hands."""
     if hand_type == "linker_l20":
