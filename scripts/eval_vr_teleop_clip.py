@@ -211,7 +211,13 @@ def _make_contact_sheet(images: list[np.ndarray], cols: int = 3) -> np.ndarray |
     return canvas
 
 
-def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sample_every: int) -> None:
+def evaluate_clip(
+    clip_dir: Path,
+    out_dir: Path,
+    config_path: Path | None,
+    sample_every: int,
+    save_video: bool = False,
+) -> None:
     """Replay recorded clip through CameraInputAdapter + HandRetargeter + MuJoCo Renderer."""
     colors, depths, timestamps = _load_clip(clip_dir)
     if out_dir.exists():
@@ -253,6 +259,20 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
     gate_events: list[dict] = []
     keyframe_images: list[np.ndarray] = []
     latest_qpos: np.ndarray | None = None
+    video_writer: cv2.VideoWriter | None = None
+    if save_video and colors:
+        h_cam, w_cam = colors[0].shape[:2]
+        fps = (
+            max(5.0, min(60.0, (len(timestamps) - 1) / max(timestamps[-1] - base_t, 1e-3)))
+            if len(timestamps) > 1
+            else 25.0
+        )
+        video_writer = cv2.VideoWriter(
+            str(out_dir / "side_by_side.mp4"),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (w_cam + h_cam, h_cam),
+        )
 
     with (
         patch.object(cv2, "imshow", side_effect=_fake_imshow),
@@ -297,15 +317,18 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
                 gate_events.append({"frame": idx, "fingers": contradictions, "qpos": np.round(latest_qpos, 3).tolist()})
 
             save_this = (idx % sample_every == 0) or bool(contradictions)
-            if save_this:
+            if save_this or video_writer is not None:
                 if palm_id != -1:
                     cam.lookat[:] = data.xpos[palm_id] + np.array([0.05, 0.0, 0.0])
                 renderer.update_scene(data, camera=cam)
                 sim_rgb = renderer.render()
                 combined = _render_side_by_side(vis_cam, sim_rgb, idx, latest_qpos, contradictions)
-                cv2.imwrite(str(out_dir / f"keyframe_{idx:05d}.png"), combined)
-                if len(keyframe_images) < 12:
-                    keyframe_images.append(combined)
+                if video_writer is not None:
+                    video_writer.write(combined)
+                if save_this:
+                    cv2.imwrite(str(out_dir / f"keyframe_{idx:05d}.png"), combined)
+                    if len(keyframe_images) < 12:
+                        keyframe_images.append(combined)
 
             rows.append({
                 "frame": idx,
@@ -317,6 +340,8 @@ def evaluate_clip(clip_dir: Path, out_dir: Path, config_path: Path | None, sampl
             })
 
     adapter._hands.close()
+    if video_writer is not None:
+        video_writer.release()
 
     with (out_dir / "frames.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["frame", "ok", "states", "emas", "contradictions", "qpos"])
@@ -356,6 +381,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=_PROJECT_ROOT / "outputs" / "eval_vis")
     parser.add_argument("--hand-config", type=Path, default=None)
     parser.add_argument("--sample-every", type=int, default=20)
+    parser.add_argument("--save-video", action="store_true", help="Also write side_by_side.mp4")
     args = parser.parse_args()
 
     evaluate_clip(
@@ -363,6 +389,7 @@ def main() -> int:
         out_dir=args.out_dir.expanduser().resolve(),
         config_path=args.hand_config.expanduser().resolve() if args.hand_config else None,
         sample_every=args.sample_every,
+        save_video=args.save_video,
     )
     return 0
 

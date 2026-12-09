@@ -234,6 +234,17 @@ class CameraInputAdapter:
             total += float(np.arccos(cos_val))
         return total
 
+    def _swapped_ring_alpha(self, ema_dict, bend_plateau: float = 0.52):
+        """Evaluate ring alpha when MediaPipe tracks ring onto the longer middle channel."""
+        ex_bend_m = (
+            max(0.0, self._bend_ema["middle"] - self._base_bends["middle"])
+            if self._base_bends is not None and self._bend_ema["middle"] is not None
+            else 0.0
+        )
+        sw_len = float(np.clip((ema_dict["middle"] - 0.79) / (0.88 - 0.79), 0.0, 1.0))
+        sw_bend = float(np.clip(1.0 - (ex_bend_m - bend_plateau) / 0.42, 0.0, 1.0))
+        return sw_len * sw_bend
+
     def _update_len_states(self, world_landmarks):
         if self._base_lengths is None:
             return None, None
@@ -381,15 +392,7 @@ class CameraInputAdapter:
                         out_alphas["ring"],
                         out_alphas["middle"],
                     )
-                    # Ring is ~7-10% shorter than middle; normalize swapped middle channel against ring scale.
-                    ex_bend_m = (
-                        max(0.0, self._bend_ema["middle"] - self._base_bends["middle"])
-                        if self._base_bends is not None and self._bend_ema["middle"] is not None
-                        else 0.0
-                    )
-                    sw_len = float(np.clip((ema_dict["middle"] - 0.79) / (0.88 - 0.79), 0.0, 1.0))
-                    sw_bend = float(np.clip(1.0 - (ex_bend_m - 0.35) / 0.48, 0.0, 1.0))
-                    out_alphas["ring"] = max(out_alphas["ring"], sw_len * sw_bend)
+                    out_alphas["ring"] = max(out_alphas["ring"], self._swapped_ring_alpha(ema_dict, bend_plateau=0.35))
                 elif out_state["middle"] == 1 and out_state["ring"] == 1 and ema_dict["middle"] < 0.96:
                     out_alphas["middle"] = 0.0
                     out_state["middle"] = 0
@@ -423,17 +426,22 @@ class CameraInputAdapter:
             elif s4_latch and lp_ema < -0.05 and fr_ema < 0.30:
                 s4_latch = False
 
+            ex_bend_m = (
+                max(0.0, self._bend_ema["middle"] - self._base_bends["middle"])
+                if self._base_bends is not None and self._bend_ema["middle"] is not None
+                else 0.0
+            )
             if (
                 out_state["index"] == 0
-                and out_state["middle"] == 1
                 and out_state["ring"] == 0
                 and out_state["pinky"] == 0
                 and ema_dict["index"] < 0.68
                 and ema_dict["pinky"] < 0.72
+                and (out_state["middle"] == 1 or (ema_dict["middle"] >= 0.86 and ex_bend_m <= 0.62))
             ):
                 enter_4 = (
-                    (ema_dict["ring"] >= 0.58 and lat_proj >= 0.03)
-                    or (ema_dict["ring"] >= 0.56 and lp_ema >= 0.015 and fr_ema >= 0.36)
+                    (ema_dict["ring"] >= 0.45 and lat_proj >= 0.03)
+                    or (ema_dict["ring"] >= 0.45 and lp_ema >= 0.015 and fr_ema >= 0.36)
                 )
                 if s4_latch or enter_4:
                     s4_latch = True
@@ -445,10 +453,7 @@ class CameraInputAdapter:
                         out_alphas["ring"],
                         out_alphas["middle"],
                     )
-                    out_alphas["ring"] = max(
-                        out_alphas["ring"],
-                        float(np.clip((ema_dict["middle"] - 0.86) / 0.10, 0.0, 1.0)),
-                    )
+                    out_alphas["ring"] = max(out_alphas["ring"], self._swapped_ring_alpha(ema_dict, bend_plateau=0.52))
             elif (
                 out_state["index"] == 0
                 and out_state["middle"] == 0
@@ -470,6 +475,22 @@ class CameraInputAdapter:
                 out_alphas["ring"] = max(out_alphas["ring"], lone_len * lone_bend)
 
             self._single4_latch = s4_latch
+
+            # Lone single-3 (middle only) full straightening once middle is confirmed extended (st==1):
+            # Avoids false positives on curled 3,4 while overcoming ~0.4-0.55 rad tendon lean.
+            if (
+                not s4_latch
+                and out_state["index"] == 0
+                and out_state["middle"] == 1
+                and out_state["ring"] == 0
+                and out_state["pinky"] == 0
+                and ema_dict["index"] < 0.68
+                and ema_dict["ring"] < 0.72
+                and ema_dict["pinky"] < 0.72
+            ):
+                lone3_len = float(np.clip((ema_dict["middle"] - 0.86) / (0.915 - 0.86), 0.0, 1.0))
+                lone3_bend = float(np.clip(1.0 - (ex_bend_m - 0.52) / 0.35, 0.0, 1.0))
+                out_alphas["middle"] = max(out_alphas["middle"], lone3_len * lone3_bend)
 
             # Neighbor-coupled ring straightening for 4,5 (middle curled) and 2,3,4 / 3,4 (pinky curled):
             # A curled neighbor pulls ring slightly forward (ema ~0.79-0.86, ex_bend ~0.35-0.70 rad).
