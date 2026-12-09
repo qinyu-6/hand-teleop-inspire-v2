@@ -378,9 +378,30 @@ class CameraInputAdapter:
         out_alphas = dict(self._ext_alphas)
 
         if ema_dict is not None and state_dict is not None:
+            palm2d = max(float(np.linalg.norm(raw_landmarks[9, :2] - raw_landmarks[0, :2])), 1e-4)
+            lat_vec = raw_landmarks[17, :2] - raw_landmarks[5, :2]
+            lat_span = float(np.linalg.norm(lat_vec))
+            if lat_span >= 1e-5:
+                lat_u = lat_vec / lat_span
+                lat_proj = float(np.dot(raw_landmarks[12, :2] - raw_landmarks[9, :2], lat_u)) / palm2d
+                tip12_frac = float(np.dot(raw_landmarks[12, :2] - raw_landmarks[5, :2], lat_u)) / lat_span
+            else:
+                lat_proj, tip12_frac = 0.0, 0.0
+            d12_16 = float(np.linalg.norm(raw_landmarks[12, :2] - raw_landmarks[16, :2])) / palm2d
+            ex_bend_m = (
+                max(0.0, self._bend_ema["middle"] - self._base_bends["middle"])
+                if self._base_bends is not None and self._bend_ema["middle"] is not None
+                else 0.0
+            )
+            ex_bend_r = (
+                max(0.0, self._bend_ema["ring"] - self._base_bends["ring"])
+                if self._base_bends is not None and self._bend_ema["ring"] is not None
+                else 0.0
+            )
+
             # Targeted 4,5 (ring+pinky) disambiguation when index is curled and pinky is extended:
             # 1) [0,1,0,1] occurs when dorsal occlusion shifts ring(13..16) onto middle(9..12).
-            # 2) [0,1,1,1] with marginal middle (<0.96) occurs when 4,5 leaks partial extension to 3.
+            # 2) [0,1,1,1] occurs when 4,5 leaks extension onto middle (<0.96 or middle pulled toward ring while index is curled).
             # Keep self._len_state / self._ext_alphas unswapped so frame-to-frame EMAs do not ping-pong to 0.5.
             if out_state["index"] == 0 and out_state["pinky"] == 1:
                 if out_state["middle"] == 1 and out_state["ring"] == 0:
@@ -393,7 +414,13 @@ class CameraInputAdapter:
                         out_alphas["middle"],
                     )
                     out_alphas["ring"] = max(out_alphas["ring"], self._swapped_ring_alpha(ema_dict, bend_plateau=0.35))
-                elif out_state["middle"] == 1 and out_state["ring"] == 1 and ema_dict["middle"] < 0.96:
+                elif out_state["middle"] == 1 and out_state["ring"] == 1 and (
+                    ema_dict["middle"] < 0.96
+                    or (
+                        ema_dict["index"] < 0.68
+                        and (lat_proj >= -0.02 or d12_16 < 0.14 or ex_bend_m >= 0.35)
+                    )
+                ):
                     out_alphas["middle"] = 0.0
                     out_state["middle"] = 0
 
@@ -401,16 +428,6 @@ class CameraInputAdapter:
             # Dorsal tracking can shift an isolated extended ring onto middle ([0,1,0,0]) with positive
             # knuckle-axis tip12 offset / fraction, or leave ring slightly below 0.86 due to tendon pull.
             # Latch prevents 3 <-> 4 flicker when head-on lateral projection fluctuates near 0.
-            palm2d = max(float(np.linalg.norm(raw_landmarks[9, :2] - raw_landmarks[0, :2])), 1e-4)
-            lat_vec = raw_landmarks[17, :2] - raw_landmarks[5, :2]
-            lat_span = float(np.linalg.norm(lat_vec))
-            if lat_span >= 1e-5:
-                lat_u = lat_vec / lat_span
-                lat_proj = float(np.dot(raw_landmarks[12, :2] - raw_landmarks[9, :2], lat_u)) / palm2d
-                tip12_frac = float(np.dot(raw_landmarks[12, :2] - raw_landmarks[5, :2], lat_u)) / lat_span
-            else:
-                lat_proj, tip12_frac = 0.0, 0.0
-
             prev_lp = getattr(self, "_s4_lp_ema", None)
             prev_fr = getattr(self, "_s4_frac_ema", None)
             lp_ema = lat_proj if prev_lp is None else (0.5 * lat_proj + 0.5 * prev_lp)
@@ -426,22 +443,18 @@ class CameraInputAdapter:
             elif s4_latch and lp_ema < -0.05 and fr_ema < 0.30:
                 s4_latch = False
 
-            ex_bend_m = (
-                max(0.0, self._bend_ema["middle"] - self._base_bends["middle"])
-                if self._base_bends is not None and self._bend_ema["middle"] is not None
-                else 0.0
-            )
             if (
                 out_state["index"] == 0
                 and out_state["ring"] == 0
                 and out_state["pinky"] == 0
                 and ema_dict["index"] < 0.68
                 and ema_dict["pinky"] < 0.72
-                and (out_state["middle"] == 1 or (ema_dict["middle"] >= 0.86 and ex_bend_m <= 0.62))
+                and (out_state["middle"] == 1 or (ema_dict["middle"] >= (0.82 if s4_latch else 0.86) and ex_bend_m <= 0.62))
             ):
                 enter_4 = (
                     (ema_dict["ring"] >= 0.45 and lat_proj >= 0.03)
                     or (ema_dict["ring"] >= 0.45 and lp_ema >= 0.015 and fr_ema >= 0.36)
+                    or (ema_dict["ring"] >= 0.45 and lat_proj >= -0.01 and tip12_frac >= 0.38 and fr_ema >= 0.36)
                 )
                 if s4_latch or enter_4:
                     s4_latch = True
@@ -453,7 +466,7 @@ class CameraInputAdapter:
                         out_alphas["ring"],
                         out_alphas["middle"],
                     )
-                    out_alphas["ring"] = max(out_alphas["ring"], self._swapped_ring_alpha(ema_dict, bend_plateau=0.52))
+                    out_alphas["ring"] = max(out_alphas["ring"], self._swapped_ring_alpha(ema_dict, bend_plateau=0.56))
             elif (
                 out_state["index"] == 0
                 and out_state["middle"] == 0
@@ -461,44 +474,33 @@ class CameraInputAdapter:
                 and ema_dict["index"] < 0.68
                 and ema_dict["middle"] < 0.72
                 and ema_dict["pinky"] < 0.72
-                and (out_state["ring"] == 1 or ema_dict["ring"] >= 0.78)
+                and (out_state["ring"] == 1 or ema_dict["ring"] >= 0.80)
             ):
                 s4_latch = True
                 out_state["ring"] = 1
-                ex_bend_r = (
-                    max(0.0, self._bend_ema["ring"] - self._base_bends["ring"])
-                    if self._base_bends is not None and self._bend_ema["ring"] is not None
-                    else 0.0
-                )
-                lone_len = float(np.clip((ema_dict["ring"] - 0.74) / (0.83 - 0.74), 0.0, 1.0))
-                lone_bend = float(np.clip(1.0 - (ex_bend_r - 0.72) / 0.45, 0.0, 1.0))
+                lone_len = float(np.clip((ema_dict["ring"] - 0.75) / (0.82 - 0.75), 0.0, 1.0))
+                lone_bend = float(np.clip(1.0 - (ex_bend_r - 0.82) / 0.38, 0.0, 1.0))
                 out_alphas["ring"] = max(out_alphas["ring"], lone_len * lone_bend)
 
             self._single4_latch = s4_latch
 
-            # Lone single-3 (middle only) full straightening once middle is confirmed extended (st==1):
-            # Avoids false positives on curled 3,4 while overcoming ~0.4-0.55 rad tendon lean.
+            # Confirmed middle straightening for lone 3 (0,1,0,0) and 3,4 (0,1,1,0):
+            # Only triggers when middle is already confirmed extended (st==1), avoiding curled 3,4 false triggers.
             if (
                 not s4_latch
                 and out_state["index"] == 0
                 and out_state["middle"] == 1
-                and out_state["ring"] == 0
                 and out_state["pinky"] == 0
-                and ema_dict["index"] < 0.68
-                and ema_dict["ring"] < 0.72
+                and ema_dict["index"] < 0.70
                 and ema_dict["pinky"] < 0.72
+                and (out_state["ring"] == 1 or ema_dict["ring"] < 0.72)
             ):
                 lone3_len = float(np.clip((ema_dict["middle"] - 0.86) / (0.915 - 0.86), 0.0, 1.0))
                 lone3_bend = float(np.clip(1.0 - (ex_bend_m - 0.52) / 0.35, 0.0, 1.0))
                 out_alphas["middle"] = max(out_alphas["middle"], lone3_len * lone3_bend)
 
             # Neighbor-coupled ring straightening for 4,5 (middle curled) and 2,3,4 / 3,4 (pinky curled):
-            # A curled neighbor pulls ring slightly forward (ema ~0.79-0.86, ex_bend ~0.35-0.70 rad).
-            ex_bend_r = (
-                max(0.0, self._bend_ema["ring"] - self._base_bends["ring"])
-                if self._base_bends is not None and self._bend_ema["ring"] is not None
-                else 0.0
-            )
+            # A curled neighbor pulls ring slightly forward (ema ~0.79-0.86, ex_bend ~0.35-0.75 rad).
             if (
                 out_state["ring"] == 0
                 and (
@@ -517,7 +519,7 @@ class CameraInputAdapter:
 
             if out_state["ring"] == 1 and out_state["middle"] != out_state["pinky"]:
                 coupled_len = float(np.clip((ema_dict["ring"] - 0.75) / (0.82 - 0.75), 0.0, 1.0))
-                coupled_bend = float(np.clip(1.0 - (ex_bend_r - 0.55) / 0.42, 0.0, 1.0))
+                coupled_bend = float(np.clip(1.0 - (ex_bend_r - 0.72) / 0.32, 0.0, 1.0))
                 out_alphas["ring"] = max(out_alphas["ring"], coupled_len * coupled_bend)
 
             state_dict = out_state
