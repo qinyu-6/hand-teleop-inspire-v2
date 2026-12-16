@@ -5,8 +5,9 @@ Features:
 - Uses `v0.2.13` CameraInputAdapter + HandRetargeter("right") + apply_extension_guard unchanged.
 - Skips OpenNI2 USB depth initialization by default (`--use-depth` to enable) so hand-only control
   never hangs on Astra Pro OpenNI2 USB locks/timeouts.
-- Sends `hand_follow_angle` from a background daemon thread (latest-value overwrite) so TCP I/O
-  never stalls the camera window or optional MuJoCo left-hand preview (`--sim`).
+- Sends `set_hand_angle` (`block=False`) from a background daemon thread (latest-value overwrite)
+  so TCP I/O never stalls the camera window or optional MuJoCo left-hand preview (`--sim`).
+  (Pass `--use-follow` only if your RM65 has custom firmware supporting `hand_follow_angle`.)
 - Keeps RM65 arm completely stationary.
 """
 
@@ -186,11 +187,11 @@ def main() -> int:
     parser.add_argument("--camera-id", type=int, default=cia.COLOR_DEVICE, help="OpenCV V4L2 camera index")
     parser.add_argument("--use-depth", action="store_true", help="Enable OpenNI2 USB depth stream (not needed for hand)")
     parser.add_argument("--hand-config", default=None, help="Optional retarget YAML path")
-    parser.add_argument("--rate-hz", type=float, default=25.0, help="Max hand command send rate (Hz)")
-    parser.add_argument("--deadband", type=int, default=8, help="Min angle delta (0..1000) to trigger send")
+    parser.add_argument("--rate-hz", type=float, default=12.0, help="Max hand command send rate (Hz)")
+    parser.add_argument("--deadband", type=int, default=15, help="Min angle delta (0..1000) to trigger send")
     parser.add_argument("--speed", type=int, default=800, help="Inspire hand speed (1..1000)")
     parser.add_argument("--force", type=int, default=400, help="Inspire hand force (1..1000)")
-    parser.add_argument("--use-set-angle", action="store_true", help="Use set_hand_angle instead of hand_follow_angle")
+    parser.add_argument("--use-follow", action="store_true", help="Use hand_follow_angle (requires custom RM65 firmware)")
     parser.add_argument(
         "--zero-is-open",
         action="store_true",
@@ -230,7 +231,7 @@ def main() -> int:
             client=client,
             rate_hz=args.rate_hz,
             deadband=args.deadband,
-            use_follow=not args.use_set_angle,
+            use_follow=args.use_follow,
         )
         sender.start()
     else:
