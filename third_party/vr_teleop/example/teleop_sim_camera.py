@@ -28,6 +28,7 @@ from util.ik import solve_pose_ik
 from util.quaternion import matrix_to_quaternion
 from util.wrist_tracker import WristTracker
 from util.hand_retarget import (
+    AdaptiveQposFilter,
     HandRetargeter,
     apply_extension_guard,
     default_mediapipe_inspire_config_path,
@@ -129,6 +130,7 @@ def _run_headless_monitor(
     num_hand_actuators = config["num_hand_actuators"]
     mapping = config.get("hand_qpos_mapping")
     latest_hand_qpos = None
+    qpos_filter = AdaptiveQposFilter()
     captured_vis: dict[str, np.ndarray | None] = {"frame": None}
 
     def _fake_imshow(_win: str, img: np.ndarray) -> None:
@@ -159,9 +161,10 @@ def _run_headless_monitor(
                     if pts is not None:
                         result = hand_retargeter.retarget_mediapipe(pts)
                         if result is not None:
-                            latest_hand_qpos = apply_extension_guard(
+                            guarded = apply_extension_guard(
                                 result, camera_input.get_finger_extension_alphas(), FINGER_QPOS_SLICES
                             )
+                            latest_hand_qpos = qpos_filter.next(guarded)
                             states = camera_input.get_finger_states()
                             for name, sl in FINGER_QPOS_SLICES.items():
                                 if states.get(name, 1) == 0:
@@ -271,6 +274,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     )
 
     latest_hand_qpos = None
+    qpos_filter = AdaptiveQposFilter()
     q_sol = data.qpos[:model.nq].copy()
     num_arm_actuators = config["num_arm_actuators"]
     num_hand_actuators = config["num_hand_actuators"]
@@ -299,9 +303,10 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                         if pts is not None:
                             result = hand_retargeter.retarget_mediapipe(pts)
                             if result is not None and np.all(np.isfinite(result)):
-                                latest_hand_qpos = apply_extension_guard(
+                                guarded = apply_extension_guard(
                                     result, camera_input.get_finger_extension_alphas(), FINGER_QPOS_SLICES
                                 )
+                                latest_hand_qpos = qpos_filter.next(guarded)
                                 if hand_sender is not None:
                                     hand_sender.submit(
                                         retarget_qpos_to_hand_angles(

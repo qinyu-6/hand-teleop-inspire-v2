@@ -39,6 +39,7 @@ from rm65_hand_client import (  # noqa: E402
     retarget_qpos_to_hand_angles,
 )
 from util.hand_retarget import (  # noqa: E402
+    AdaptiveQposFilter,
     HandRetargeter,
     apply_extension_guard,
     default_mediapipe_inspire_config_path,
@@ -143,6 +144,7 @@ def main() -> int:
     last_log_t = 0.0
     latest_angles: list[int] | None = None
     latest_qpos: np.ndarray | None = None
+    qpos_filter = AdaptiveQposFilter()
 
     print("[Ready] Show right hand to camera (open palm ~2s to calibrate). Press 'q' in Camera window or Ctrl+C to quit.")
     print(f"[Channels] {INSPIRE_CHANNEL_NAMES} (open_is_1000={open_is_1000}, use_depth={args.use_depth})")
@@ -155,11 +157,12 @@ def main() -> int:
                 if pts is not None:
                     result = retargeter.retarget_mediapipe(pts)
                     if result is not None and np.all(np.isfinite(result)):
-                        latest_qpos = apply_extension_guard(
+                        guarded = apply_extension_guard(
                             result,
                             camera_input.get_finger_extension_alphas("right"),
                             _FINGER_QPOS_SLICES,
                         )
+                        latest_qpos = qpos_filter.next(guarded)
                         latest_angles = retarget_qpos_to_hand_angles(
                             latest_qpos,
                             open_is_1000=open_is_1000,

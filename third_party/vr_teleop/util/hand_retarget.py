@@ -164,3 +164,44 @@ def apply_extension_guard(
             seg = np.maximum(seg, 0.0)
         out[idx] = seg
     return out
+
+
+class AdaptiveQposFilter:
+    """Velocity-adaptive low-pass + deadband + slew-rate filter for smooth hand qpos."""
+
+    def __init__(
+        self,
+        k_min: float = 0.20,
+        k_max: float = 0.58,
+        deadband: float = 0.012,
+        max_step: float = 0.35,
+        thumb_yaw_k_max: float = 0.28,
+    ) -> None:
+        self.k_min = k_min
+        self.k_max = k_max
+        self.deadband = deadband
+        self.max_step = max_step
+        self.thumb_yaw_k_max = thumb_yaw_k_max
+        self._prev: np.ndarray | None = None
+
+    def reset(self) -> None:
+        """Clear filter history (e.g. after extended tracking loss)."""
+        self._prev = None
+
+    def next(self, target: np.ndarray) -> np.ndarray:
+        """Filter target 12-DOF hand qpos with deadband and adaptive step response."""
+        tgt = np.asarray(target, dtype=np.float32)
+        if self._prev is None or self._prev.shape != tgt.shape:
+            self._prev = tgt.copy()
+            return self._prev.copy()
+        diff = tgt - self._prev
+        adiff = np.abs(diff)
+        t = np.clip((adiff - 0.015) / (0.20 - 0.015), 0.0, 1.0)
+        k = self.k_min + (self.k_max - self.k_min) * t
+        if k.size > 8:
+            k[8] = min(float(k[8]), self.thumb_yaw_k_max)
+        step = np.where(adiff < self.deadband, 0.0, k * diff)
+        if self.max_step > 0.0:
+            step = np.clip(step, -self.max_step, self.max_step)
+        self._prev = self._prev + step
+        return self._prev.copy()

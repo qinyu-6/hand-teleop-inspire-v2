@@ -145,9 +145,10 @@ class CameraInputAdapter:
         self._len_ema = {n: None for n in FINGER_CHAINS}
         self._bend_ema = {n: None for n in FINGER_CHAINS}
         self._len_state = {n: 1 for n in FINGER_CHAINS}
-        self._ext_alphas = {n: 0.0 for n in FINGER_CHAINS}
+        self._ext_alphas = {n: None for n in FINGER_CHAINS}
         self._out_len_state = dict(self._len_state)
-        self._out_ext_alphas = dict(self._ext_alphas)
+        self._out_ext_alphas = {n: 0.0 for n in FINGER_CHAINS}
+        self._smooth_out_alphas = None
         self._single4_latch = False
         self._s4_lp_ema = None
         self._s4_frac_ema = None
@@ -234,6 +235,18 @@ class CameraInputAdapter:
             total += float(np.arccos(cos_val))
         return total
 
+    @staticmethod
+    def _finger_only_bend_3d(world_landmarks, chain4):
+        """Sum PIP+DIP 3D bend angles (excludes wrist->MCP knuckle angle that shifts in dorsal view)."""
+        return CameraInputAdapter._finger_bend_3d(world_landmarks, chain4)
+
+    @staticmethod
+    def _straight_ratio_3d(world_landmarks, chain4):
+        """3D chord-to-arc ratio ||tip - mcp|| / sum(||seg||), invariant to palm vs dorsal flip."""
+        pts = world_landmarks[list(chain4)]
+        chain_len = float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+        return float(np.linalg.norm(pts[-1] - pts[0])) / max(chain_len, 1e-6)
+
     def _swapped_ring_alpha(self, ema_dict, bend_plateau: float = 0.52):
         """Evaluate ring alpha when MediaPipe tracks ring onto the longer middle channel."""
         ex_bend_m = (
@@ -278,7 +291,8 @@ class CameraInputAdapter:
                 raw_alpha = s_bend * s_len
                 if name == "middle" and self._len_state["index"] == 0 and self._len_state["middle"] == 0:
                     raw_alpha *= 0.25
-                self._ext_alphas[name] = 0.5 * raw_alpha + 0.5 * self._ext_alphas[name]
+                prev_a = self._ext_alphas.get(name)
+                self._ext_alphas[name] = raw_alpha if prev_a is None else (0.5 * raw_alpha + 0.5 * prev_a)
             else:
                 self._ext_alphas[name] = 0.0
         return dict(self._len_ema), dict(self._len_state)
@@ -307,6 +321,7 @@ class CameraInputAdapter:
         if not results.multi_hand_landmarks:
             self._latest_wrist_pos_m = None
             self._world_ema = None
+            self._smooth_out_alphas = None
             self._single4_latch = False
             self._s4_lp_ema = None
             self._s4_frac_ema = None
@@ -375,7 +390,7 @@ class CameraInputAdapter:
 
         ema_dict, state_dict = self._update_len_states(world_landmarks)
         out_state = dict(state_dict) if state_dict is not None else dict(self._len_state)
-        out_alphas = dict(self._ext_alphas)
+        out_alphas = {n: (0.0 if v is None else float(v)) for n, v in self._ext_alphas.items()}
 
         if ema_dict is not None and state_dict is not None:
             palm2d = max(float(np.linalg.norm(raw_landmarks[9, :2] - raw_landmarks[0, :2])), 1e-4)
@@ -522,7 +537,39 @@ class CameraInputAdapter:
                 coupled_bend = float(np.clip(1.0 - (ex_bend_r - 0.72) / 0.32, 0.0, 1.0))
                 out_alphas["ring"] = max(out_alphas["ring"], coupled_len * coupled_bend)
 
+            # Dorsal / cross-orientation 4-finger & 5-finger (12345) full-extension guard:
+            # Flipping from palm calibration to dorsal open shifts wrist->tip (~0.78-0.88) and
+            # knuckle angle, keeping raw alphas for 2,3,4 low even when all fingers are straight.
+            sr3 = {n: self._straight_ratio_3d(world_landmarks, FINGER_CHAINS[n]) for n in _FINGER_ORDER}
+            fb = {n: self._finger_only_bend_3d(world_landmarks, FINGER_CHAINS[n]) for n in _FINGER_ORDER}
+            if all(
+                sr3[n] >= 0.905 and fb[n] <= 1.02 and ema_dict[n] >= 0.77
+                for n in ("index", "middle", "ring", "pinky")
+            ):
+                thumb_straight = sr3["thumb"] >= 0.92 and fb["thumb"] <= 0.95 and ema_dict["thumb"] >= 0.80
+                targets = _FINGER_ORDER if thumb_straight else ("index", "middle", "ring", "pinky")
+                for n in targets:
+                    out_state[n] = 1
+                    a_sr = float(np.clip((sr3[n] - 0.89) / (0.935 - 0.89), 0.0, 1.0))
+                    a_fb = float(np.clip(1.0 - (fb[n] - 0.90) / 0.35, 0.0, 1.0))
+                    a_ln = float(np.clip((ema_dict[n] - 0.74) / (0.785 - 0.74), 0.0, 1.0))
+                    out_alphas[n] = max(out_alphas[n], a_sr * a_fb * a_ln)
+
             state_dict = out_state
+
+        smooth_prev = getattr(self, "_smooth_out_alphas", None)
+        if ema_dict is not None:
+            if smooth_prev is None:
+                smooth_out = dict(out_alphas)
+            else:
+                smooth_out = {}
+                for n in _FINGER_ORDER:
+                    tgt = float(out_alphas[n])
+                    prev = float(smooth_prev[n])
+                    k = 0.40 if tgt >= prev else (0.58 if out_state[n] == 0 and tgt < 0.1 else 0.45)
+                    smooth_out[n] = k * tgt + (1.0 - k) * prev
+            self._smooth_out_alphas = smooth_out
+            out_alphas = dict(smooth_out)
 
         self._out_len_state = out_state
         self._out_ext_alphas = out_alphas
@@ -661,7 +708,8 @@ class CameraInputAdapter:
         return dict(getattr(self, "_out_len_state", self._len_state))
 
     def get_finger_extension_alphas(self, side="right"):
-        return dict(getattr(self, "_out_ext_alphas", self._ext_alphas))
+        raw = getattr(self, "_out_ext_alphas", self._ext_alphas)
+        return {k: (0.0 if v is None else float(v)) for k, v in raw.items()}
 
     def stop(self):
         self._cap.release()

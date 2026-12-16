@@ -33,6 +33,7 @@ for _p in (_VR_TELEOP_DIR, _ANYDEX_DIR, _CAMERA_DIR):
 
 import camera_input_adapter as cia  # noqa: E402
 from util.hand_retarget import (  # noqa: E402
+    AdaptiveQposFilter,
     HandRetargeter,
     apply_extension_guard,
     default_mediapipe_inspire_config_path,
@@ -137,7 +138,13 @@ def _build_offline_adapter(colors: list[np.ndarray], depths: list[np.ndarray]) -
     adapter._len_ema = {n: None for n in cia.FINGER_CHAINS}
     adapter._bend_ema = {n: None for n in cia.FINGER_CHAINS}
     adapter._len_state = {n: 1 for n in cia.FINGER_CHAINS}
-    adapter._ext_alphas = {n: 0.0 for n in cia.FINGER_CHAINS}
+    adapter._ext_alphas = {n: None for n in cia.FINGER_CHAINS}
+    adapter._out_len_state = dict(adapter._len_state)
+    adapter._out_ext_alphas = {n: 0.0 for n in cia.FINGER_CHAINS}
+    adapter._smooth_out_alphas = None
+    adapter._single4_latch = False
+    adapter._s4_lp_ema = None
+    adapter._s4_frac_ema = None
     return adapter
 
 
@@ -259,6 +266,7 @@ def evaluate_clip(
     gate_events: list[dict] = []
     keyframe_images: list[np.ndarray] = []
     latest_qpos: np.ndarray | None = None
+    qpos_filter = AdaptiveQposFilter()
     video_writer: cv2.VideoWriter | None = None
     if save_video and colors:
         h_cam, w_cam = colors[0].shape[:2]
@@ -297,6 +305,7 @@ def evaluate_clip(
                         res = apply_extension_guard(
                             res, adapter.get_finger_extension_alphas("right"), _FINGER_QPOS_SLICES
                         )
+                        res = qpos_filter.next(res)
                         latest_qpos = res
                         qpos_history.append(res.copy())
                         states = adapter.get_finger_states("right")
