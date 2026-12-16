@@ -63,13 +63,14 @@ def main() -> int:
     )
     parser.add_argument("--rm65-ip", default="192.168.1.18", help="RM65 controller IP")
     parser.add_argument("--rm65-port", type=int, default=8080, help="RM65 JSON TCP port")
-    parser.add_argument("--camera-id", type=int, default=cia.COLOR_DEVICE, help="OpenCV V4L2 camera index")
+    parser.add_argument("--camera-id", type=int, default=None, help="Optional V4L2 camera index (default: auto-detect Astra Pro)")
     parser.add_argument("--use-depth", action="store_true", help="Enable OpenNI2 USB depth stream (not needed for hand)")
     parser.add_argument("--hand-config", default=None, help="Optional retarget YAML path")
     parser.add_argument("--rate-hz", type=float, default=12.0, help="Max hand command send rate (Hz)")
     parser.add_argument("--deadband", type=int, default=15, help="Min angle delta (0..1000) to trigger send")
-    parser.add_argument("--speed", type=int, default=800, help="Inspire hand speed (1..1000)")
-    parser.add_argument("--force", type=int, default=400, help="Inspire hand force (1..1000)")
+    parser.add_argument("--speed", type=int, default=500, help="Inspire hand speed (1..1000)")
+    parser.add_argument("--force", type=int, default=350, help="Inspire hand force (1..1000)")
+    parser.add_argument("--min-angle", type=int, default=70, help="Safety floor for closed angle (0..900, avoid 0 bottom-out)")
     parser.add_argument("--use-follow", action="store_true", help="Use hand_follow_angle (requires custom RM65 firmware)")
     parser.add_argument(
         "--zero-is-open",
@@ -106,13 +107,22 @@ def main() -> int:
         client.set_hand_force(args.force)
         print(f"[RM65] Opening left Inspire hand -> {[open_val] * 6}")
         client.set_hand_angle([open_val] * 6, block=True)
+        hand_log = _REAL_DIR / "logs" / f"hand_cmd_{time.strftime('%Y%m%d_%H%M%S')}.log"
         sender = AsyncHandSender(
             client=client,
             rate_hz=args.rate_hz,
             deadband=args.deadband,
             use_follow=args.use_follow,
+            log_path=hand_log,
         )
+        sender.log_event("init", {
+            "speed": args.speed,
+            "force": args.force,
+            "min_angle": args.min_angle,
+            "open_val": open_val,
+        })
         sender.start()
+        print(f"[Safety] min_angle={args.min_angle} speed={args.speed} force={args.force} log={hand_log}")
     else:
         print("[DryRun] Hardware connection disabled; commands will only be printed.")
 
@@ -166,6 +176,7 @@ def main() -> int:
                         latest_angles = retarget_qpos_to_hand_angles(
                             latest_qpos,
                             open_is_1000=open_is_1000,
+                            min_angle=args.min_angle,
                         )
                         if sender is not None:
                             sender.submit(latest_angles)
@@ -193,7 +204,7 @@ def main() -> int:
             sender.stop()
         if client is not None:
             try:
-                client.set_hand_angle([open_val] * 6, block=False, wait_reply=True)
+                client.set_hand_angle([open_val] * 6, block=True, wait_reply=True)
             except Exception as exc:
                 print(f"[Warn] Failed to reset hand on exit: {exc}")
             client.close()

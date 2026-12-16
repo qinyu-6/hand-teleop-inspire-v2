@@ -31,14 +31,27 @@ def main() -> int:
         choices=range(6),
         help="Test only one specific channel index (0..5)",
     )
-    parser.add_argument("--value", type=int, default=500, help="Target angle for single-channel test (0..1000)")
+    parser.add_argument("--value", type=int, default=650, help="Target angle for single-channel test (0..1000)")
     parser.add_argument("--open-val", type=int, default=1000, help="Return/open value (1000 or 0)")
+    parser.add_argument("--min-angle", type=int, default=70, help="Safety lower clamp for --value/--open-val (prevent hitting 0)")
     args = parser.parse_args()
+
+    safe_val = max(args.value, args.min_angle) if args.open_val >= args.min_angle else args.value
+    if safe_val != args.value:
+        print(f"[Safety] Clamped --value {args.value} -> {safe_val} (min_angle={args.min_angle})")
 
     with RM65HandClient(args.ip, args.port, timeout=4.0) as client:
         print("Version :", client.get_arm_software_version())
         print("State   :", client.get_current_arm_state())
         print("ToolVolt:", client.get_tool_voltage())
+        try:
+            print("HandStat:", client.get_hand_state())
+        except Exception as exc:
+            print("HandStat err:", exc)
+        try:
+            print("RMPlus  :", client.get_rm_plus_state_info())
+        except Exception as exc:
+            print("RMPlus err:", exc)
 
         if args.query_only:
             return 0
@@ -48,8 +61,8 @@ def main() -> int:
 
         if args.channel is not None:
             cmd = [-1] * 6
-            cmd[args.channel] = args.value
-            print(f"Moving channel {args.channel} ({INSPIRE_CHANNEL_NAMES[args.channel]}) -> {args.value}")
+            cmd[args.channel] = safe_val
+            print(f"Moving channel {args.channel} ({INSPIRE_CHANNEL_NAMES[args.channel]}) -> {safe_val}")
             print("Reply   :", client.set_hand_angle(cmd, block=True))
             time.sleep(1.2)
             cmd[args.channel] = args.open_val
@@ -63,8 +76,8 @@ def main() -> int:
             time.sleep(1.0)
             for idx, name in enumerate(INSPIRE_CHANNEL_NAMES):
                 cmd = [-1] * 6
-                cmd[idx] = args.value
-                print(f"\n[Channel {idx} - expected {name}] -> {args.value}")
+                cmd[idx] = safe_val
+                print(f"\n[Channel {idx} - expected {name}] -> {safe_val}")
                 print("Reply   :", client.set_hand_angle(cmd, block=True))
                 time.sleep(1.2)
                 cmd[idx] = args.open_val

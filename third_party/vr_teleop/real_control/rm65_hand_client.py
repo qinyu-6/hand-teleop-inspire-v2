@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Iterable
 from unittest.mock import patch
 
@@ -26,17 +27,23 @@ def retarget_qpos_to_hand_angles(
     qpos: np.ndarray,
     open_is_1000: bool = True,
     thumb_yaw_open_is_1000: bool | None = None,
+    min_angle: int = 70,
+    max_angle: int = 1000,
 ) -> list[int]:
     """Map 12-DOF Inspire retarget qpos (rad) to 6-channel RM65 hand_angle integers (0..1000).
 
     In MuJoCo / AnyDexRetarget, 0 rad is fully extended (open) and max_rad is fully flexed.
-    By default (`open_is_1000=True`), 0 rad maps to 1000 (open) and max_rad maps to 0 (closed),
-    matching Inspire native protocol and `example/teleop_real.py`.
+    By default (`open_is_1000=True`), 0 rad maps to `max_angle` (1000=open) and max_rad maps
+    to `min_angle` (default 70, avoiding hard mechanical bottom-out at 0).
     Pass `open_is_1000=False` if your RM65 firmware treats 0 as open and 1000 as closed.
     """
     arr = np.asarray(qpos, dtype=np.float64)
     if arr.shape[0] < 10 or not np.all(np.isfinite(arr)):
         raise ValueError("Invalid Inspire retarget qpos: expected >=10 finite values")
+
+    lo = int(np.clip(min_angle, 0, 999))
+    hi = int(np.clip(max_angle, lo + 1, 1000))
+    span = float(hi - lo)
 
     yaw_inv = open_is_1000 if thumb_yaw_open_is_1000 is None else thumb_yaw_open_is_1000
     inverts = (open_is_1000, open_is_1000, open_is_1000, open_is_1000, open_is_1000, yaw_inv)
@@ -45,8 +52,10 @@ def retarget_qpos_to_hand_angles(
     for idx, max_rad, inv in zip(INSPIRE_CHANNEL_INDICES, INSPIRE_CHANNEL_MAX_RAD, inverts):
         norm = float(np.clip(arr[idx] / max_rad, 0.0, 1.0))
         if inv:
-            norm = 1.0 - norm
-        angles.append(int(np.clip(round(norm * 1000.0), 0, 1000)))
+            val = lo + (1.0 - norm) * span
+        else:
+            val = (1000 - hi) + norm * span
+        angles.append(int(np.clip(round(val), 0, 1000)))
     return angles
 
 
@@ -118,6 +127,12 @@ class RM65HandClient:
     def get_tool_voltage(self) -> dict | None:
         return self.send_command({"command": "get_tool_voltage"})
 
+    def get_hand_state(self) -> dict | None:
+        return self.send_command({"command": "get_hand_state"})
+
+    def get_rm_plus_state_info(self) -> dict | None:
+        return self.send_command({"command": "get_rm_plus_state_info"})
+
     def set_hand_speed(self, speed: int = 500) -> dict | None:
         speed_clamped = int(np.clip(speed, 1, 1000))
         return self.send_command({"command": "set_hand_speed", "hand_speed": speed_clamped})
@@ -169,6 +184,7 @@ class AsyncHandSender:
         rate_hz: float = 12.0,
         deadband: int = 15,
         use_follow: bool = False,
+        log_path: str | Path | None = None,
     ) -> None:
         self._client = client
         self._period = 1.0 / max(rate_hz, 1.0)
@@ -180,6 +196,20 @@ class AsyncHandSender:
         self._stop_evt = threading.Event()
         self._thread = threading.Thread(target=self._run, name="rm65-hand-sender", daemon=True)
         self._last_err_t = 0.0
+        self._log_fp = None
+        if log_path is not None:
+            p = Path(log_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._log_fp = p.open("a", encoding="utf-8", buffering=1)
+
+    def log_event(self, event: str, data: object) -> None:
+        if self._log_fp is None:
+            return
+        try:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            self._log_fp.write(f"[{ts}] {event}: {json.dumps(data, ensure_ascii=False)}\n")
+        except Exception:
+            pass
 
     def start(self) -> None:
         self._thread.start()
@@ -191,6 +221,11 @@ class AsyncHandSender:
     def stop(self) -> None:
         self._stop_evt.set()
         self._thread.join(timeout=1.0)
+        if self._log_fp is not None:
+            try:
+                self._log_fp.close()
+            finally:
+                self._log_fp = None
 
     def _run(self) -> None:
         while not self._stop_evt.is_set():
@@ -207,11 +242,13 @@ class AsyncHandSender:
             ):
                 try:
                     if self._use_follow:
-                        self._client.hand_follow_angle(target, wait_reply=True)
+                        reply = self._client.hand_follow_angle(target, wait_reply=True)
                     else:
-                        self._client.set_hand_angle(target, block=False, wait_reply=True)
+                        reply = self._client.set_hand_angle(target, block=False, wait_reply=True)
                     self._last_sent = target
+                    self.log_event("hand_angle", {"cmd": target, "reply": reply})
                 except Exception as exc:
+                    self.log_event("send_err", {"cmd": target, "error": str(exc)})
                     if time.time() - self._last_err_t > 1.0:
                         print(f"[RM65 Warn] send failed: {exc}")
                         self._last_err_t = time.time()

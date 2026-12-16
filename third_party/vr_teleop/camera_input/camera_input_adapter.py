@@ -11,7 +11,39 @@ from openni import openni2
 import time
 
 REDIST_PATH = str(Path(__file__).resolve().parent / "OpenNI-Linux-x64-2.3" / "Redist")
-COLOR_DEVICE = 2 
+COLOR_DEVICE = 2
+
+
+def find_astra_camera_id(default: int = COLOR_DEVICE) -> int:
+    """Resolve the V4L2 index of Orbbec Astra Pro RGB camera, preferring capture node index==0."""
+    v4l_root = Path("/sys/class/video4linux")
+    if not v4l_root.is_dir():
+        return default
+    fallback = None
+    candidates = sorted(
+        v4l_root.glob("video*"),
+        key=lambda p: int(p.name[5:]) if p.name[5:].isdigit() else 9999,
+    )
+    for node in candidates:
+        suffix = node.name[5:]
+        if not suffix.isdigit():
+            continue
+        idx_num = int(suffix)
+        try:
+            name = (node / "name").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        except OSError:
+            continue
+        if "astra" not in name and "orbbec" not in name:
+            continue
+        try:
+            dev_index = (node / "index").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            dev_index = "0"
+        if dev_index == "0":
+            return idx_num
+        if fallback is None:
+            fallback = idx_num
+    return default if fallback is None else fallback
 
 Y_OFFSET = 0
 SAMPLE_RADIUS = 3
@@ -88,7 +120,7 @@ _EXT_LEN_RANGE = {
 
 
 class CameraInputAdapter:
-    def __init__(self, camera_id=COLOR_DEVICE):
+    def __init__(self, camera_id=None):
         openni2.initialize(REDIST_PATH)
         
         self._dev = openni2.Device.open_any()
@@ -98,6 +130,9 @@ class CameraInputAdapter:
         if self._dev.is_image_registration_mode_supported(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR):
             self._dev.set_image_registration_mode(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR)
 
+        if camera_id is None:
+            camera_id = find_astra_camera_id()
+        print(f"[Camera] Opening V4L2 device /dev/video{camera_id}")
         self._cap = cv2.VideoCapture(camera_id, cv2.CAP_V4L2)
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)

@@ -237,7 +237,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     hand_retargeter = HandRetargeter(inspire_cfg, "right")
 
     use_depth = args.use_depth if args.rm65_ip else (not args.no_depth)
-    camera_input = create_camera_adapter(cia, use_depth=use_depth, fallback_rgb=True)
+    camera_input = create_camera_adapter(cia, use_depth=use_depth, camera_id=args.camera_id, fallback_rgb=True)
     hand_side = config.get("hand_side", "right")
     print(f"  Input: Camera (right-hand tracking, use_depth={use_depth}) -> RM65 + Inspire ({hand_side} hand sim)")
 
@@ -257,13 +257,22 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
         rm65_client.set_hand_speed(args.hand_speed)
         rm65_client.set_hand_force(args.hand_force)
         rm65_client.set_hand_angle([open_val] * 6, block=True)
+        hand_log = Path(__file__).resolve().parent.parent / "real_control" / "logs" / f"hand_cmd_{time.strftime('%Y%m%d_%H%M%S')}.log"
         hand_sender = AsyncHandSender(
             rm65_client,
             rate_hz=args.hand_rate_hz,
             deadband=args.hand_deadband,
             use_follow=False,
+            log_path=hand_log,
         )
+        hand_sender.log_event("init", {
+            "speed": args.hand_speed,
+            "force": args.hand_force,
+            "min_angle": args.hand_min_angle,
+            "open_val": open_val,
+        })
         hand_sender.start()
+        print(f"  Real Hand safety: min_angle={args.hand_min_angle} speed={args.hand_speed} force={args.hand_force} log={hand_log}")
     
     tracker = WristTracker(
         initial_site_pos, initial_site_quat,
@@ -312,6 +321,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                                         retarget_qpos_to_hand_angles(
                                             latest_hand_qpos,
                                             open_is_1000=open_is_1000,
+                                            min_angle=args.hand_min_angle,
                                         )
                                     )
 
@@ -347,7 +357,7 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
             hand_sender.stop()
         if rm65_client is not None:
             try:
-                rm65_client.set_hand_angle([open_val] * 6, block=False, wait_reply=True)
+                rm65_client.set_hand_angle([open_val] * 6, block=True, wait_reply=True)
             except Exception as exc:
                 print(f"  [RM65 Warn] failed to reset hand on exit: {exc}")
             rm65_client.close()
@@ -371,14 +381,16 @@ def main():
         "--monitor-dir",
         default=str(_Path(__file__).resolve().parent.parent.parent.parent / "outputs" / "live_monitor"),
     )
+    parser.add_argument("--camera-id", type=int, default=None, help="Optional V4L2 camera index (default: auto-detect Astra Pro)")
     parser.add_argument("--no-depth", action="store_true", help="Skip OpenNI2 USB depth stream (RGB-only hand mode)")
     parser.add_argument("--use-depth", action="store_true", help="Force OpenNI2 USB depth probe even when --rm65-ip is set")
     parser.add_argument("--rm65-ip", default=None, help="Optional RM65 controller IP to mirror hand control onto real Inspire Hand")
     parser.add_argument("--rm65-port", type=int, default=8080, help="RM65 JSON TCP port")
     parser.add_argument("--hand-rate-hz", type=float, default=12.0, help="Max real hand command rate (Hz)")
     parser.add_argument("--hand-deadband", type=int, default=15, help="Min angle delta (0..1000) to trigger real hand send")
-    parser.add_argument("--hand-speed", type=int, default=800, help="Real Inspire hand speed (1..1000)")
-    parser.add_argument("--hand-force", type=int, default=400, help="Real Inspire hand force (1..1000)")
+    parser.add_argument("--hand-speed", type=int, default=500, help="Real Inspire hand speed (1..1000)")
+    parser.add_argument("--hand-force", type=int, default=350, help="Real Inspire hand force (1..1000)")
+    parser.add_argument("--hand-min-angle", type=int, default=70, help="Safety floor for closed angle (0..900, avoid 0 bottom-out)")
     parser.add_argument("--zero-is-open", action="store_true", help="Use 0=open, 1000=closed instead of 1000=open, 0=closed")
     args = parser.parse_args()
     robot_name = args.robot
