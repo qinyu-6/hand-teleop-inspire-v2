@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
+import sys
+import threading
+import time
 from typing import Iterable
+from unittest.mock import patch
 
 import numpy as np
 
@@ -153,3 +158,161 @@ class RM65HandClient:
             if v != -1 and not (0 <= v <= 1000):
                 raise ValueError(f"hand_angle value out of range (-1 or 0..1000): {v}")
         return vals
+
+
+class AsyncHandSender:
+    """Background sender thread that forwards only the latest hand_angle target."""
+
+    def __init__(
+        self,
+        client: RM65HandClient,
+        rate_hz: float = 12.0,
+        deadband: int = 15,
+        use_follow: bool = False,
+    ) -> None:
+        self._client = client
+        self._period = 1.0 / max(rate_hz, 1.0)
+        self._deadband = int(deadband)
+        self._use_follow = bool(use_follow)
+        self._lock = threading.Lock()
+        self._pending: list[int] | None = None
+        self._last_sent: list[int] | None = None
+        self._stop_evt = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="rm65-hand-sender", daemon=True)
+        self._last_err_t = 0.0
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def submit(self, angles: list[int]) -> None:
+        with self._lock:
+            self._pending = list(angles)
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        self._thread.join(timeout=1.0)
+
+    def _run(self) -> None:
+        while not self._stop_evt.is_set():
+            t0 = time.time()
+            target = None
+            with self._lock:
+                if self._pending is not None:
+                    target = self._pending
+                    self._pending = None
+
+            if target is not None and (
+                self._last_sent is None
+                or any(abs(a - b) >= self._deadband for a, b in zip(target, self._last_sent))
+            ):
+                try:
+                    if self._use_follow:
+                        self._client.hand_follow_angle(target, wait_reply=True)
+                    else:
+                        self._client.set_hand_angle(target, block=False, wait_reply=True)
+                    self._last_sent = target
+                except Exception as exc:
+                    if time.time() - self._last_err_t > 1.0:
+                        print(f"[RM65 Warn] send failed: {exc}")
+                        self._last_err_t = time.time()
+
+            rem = self._period - (time.time() - t0)
+            if rem > 0:
+                self._stop_evt.wait(rem)
+
+
+class _DummyDepthFrame:
+    def __init__(self, height: int = 480, width: int = 640) -> None:
+        self.height = height
+        self.width = width
+        self._buf = np.zeros((height, width), dtype=np.uint16).tobytes()
+
+    def get_buffer_as_uint16(self) -> bytes:
+        return self._buf
+
+
+class _DummyDepthStream:
+    def __init__(self) -> None:
+        self._frame = _DummyDepthFrame()
+
+    def start(self) -> None:
+        pass
+
+    def read_frame(self) -> _DummyDepthFrame:
+        return self._frame
+
+    def stop(self) -> None:
+        pass
+
+
+class _DummyOpenniDev:
+    def create_depth_stream(self) -> _DummyDepthStream:
+        return _DummyDepthStream()
+
+    def is_image_registration_mode_supported(self, _mode) -> bool:
+        return False
+
+    def set_image_registration_mode(self, _mode) -> None:
+        pass
+
+
+class _DummyOpenNI2:
+    IMAGE_REGISTRATION_DEPTH_TO_COLOR = 1
+
+    class Device:
+        @staticmethod
+        def open_any() -> _DummyOpenniDev:
+            return _DummyOpenniDev()
+
+    @staticmethod
+    def initialize(_path: str) -> None:
+        pass
+
+    @staticmethod
+    def unload() -> None:
+        pass
+
+
+def _probe_openni2_ready(redist_path: str, timeout_s: float = 2.5) -> tuple[bool, str]:
+    """Probe OpenNI2 Device.open_any() in a child process so C-level USB hangs cannot wedge callers."""
+    probe_code = (
+        "import sys; from openni import openni2; "
+        "openni2.initialize(sys.argv[1]); dev = openni2.Device.open_any(); openni2.unload()"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code, str(redist_path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode == 0:
+            return True, ""
+        msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return False, msg.splitlines()[-1] if msg else f"exit {proc.returncode}"
+    except subprocess.TimeoutExpired:
+        return False, f"OpenNI2 Device.open_any() timed out after {timeout_s:.1f}s"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def create_camera_adapter(cia_module, use_depth: bool = True, camera_id: int | None = None, fallback_rgb: bool = True):
+    """Create CameraInputAdapter, with optional RGB-only mode or automatic OpenNI2 fallback."""
+    kwargs = {} if camera_id is None else {"camera_id": camera_id}
+    if not use_depth:
+        with patch.object(cia_module, "openni2", _DummyOpenNI2):
+            return cia_module.CameraInputAdapter(**kwargs)
+    if fallback_rgb:
+        ok, reason = _probe_openni2_ready(getattr(cia_module, "REDIST_PATH", ""), timeout_s=2.5)
+        if not ok:
+            print(f"[Camera Warn] OpenNI2 depth unavailable ({reason}); falling back to RGB-only mode.")
+            with patch.object(cia_module, "openni2", _DummyOpenNI2):
+                return cia_module.CameraInputAdapter(**kwargs)
+    try:
+        return cia_module.CameraInputAdapter(**kwargs)
+    except Exception as exc:
+        if not fallback_rgb:
+            raise
+        print(f"[Camera Warn] OpenNI2 depth unavailable ({exc}); falling back to RGB-only mode.")
+        with patch.object(cia_module, "openni2", _DummyOpenNI2):
+            return cia_module.CameraInputAdapter(**kwargs)

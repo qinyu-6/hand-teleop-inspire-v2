@@ -15,10 +15,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 
@@ -35,7 +33,9 @@ for _p in (_REAL_DIR, _VR_TELEOP_DIR, _ANYDEX_DIR, _CAMERA_DIR):
 import camera_input_adapter as cia  # noqa: E402
 from rm65_hand_client import (  # noqa: E402
     INSPIRE_CHANNEL_NAMES,
+    AsyncHandSender,
     RM65HandClient,
+    create_camera_adapter,
     retarget_qpos_to_hand_angles,
 )
 from util.hand_retarget import (  # noqa: E402
@@ -54,128 +54,6 @@ _FINGER_QPOS_SLICES = {
 }
 _LEFT_HAND_QPOS_MAPPING = [8, 9, 10, 11, 0, 1, 2, 3, 6, 7, 4, 5]
 _HOME_ARM_QPOS = np.array([0.0, -0.522, -1.81, 0.0099, 0.782, 0.0], dtype=np.float64)
-
-
-class _DummyDepthFrame:
-    def __init__(self, height: int = 480, width: int = 640) -> None:
-        self.height = height
-        self.width = width
-        self._buf = np.zeros((height, width), dtype=np.uint16).tobytes()
-
-    def get_buffer_as_uint16(self) -> bytes:
-        return self._buf
-
-
-class _DummyDepthStream:
-    def __init__(self) -> None:
-        self._frame = _DummyDepthFrame()
-
-    def start(self) -> None:
-        pass
-
-    def read_frame(self) -> _DummyDepthFrame:
-        return self._frame
-
-    def stop(self) -> None:
-        pass
-
-
-class _DummyOpenniDev:
-    def create_depth_stream(self) -> _DummyDepthStream:
-        return _DummyDepthStream()
-
-    def is_image_registration_mode_supported(self, _mode) -> bool:
-        return False
-
-    def set_image_registration_mode(self, _mode) -> None:
-        pass
-
-
-class _DummyOpenNI2:
-    IMAGE_REGISTRATION_DEPTH_TO_COLOR = 1
-
-    class Device:
-        @staticmethod
-        def open_any() -> _DummyOpenniDev:
-            return _DummyOpenniDev()
-
-    @staticmethod
-    def initialize(_path: str) -> None:
-        pass
-
-    @staticmethod
-    def unload() -> None:
-        pass
-
-
-def _create_camera_adapter(use_depth: bool, camera_id: int) -> cia.CameraInputAdapter:
-    """Create CameraInputAdapter; skip OpenNI2 USB depth unless explicitly requested."""
-    if use_depth:
-        return cia.CameraInputAdapter(camera_id=camera_id)
-    with patch.object(cia, "openni2", _DummyOpenNI2):
-        return cia.CameraInputAdapter(camera_id=camera_id)
-
-
-class _AsyncHandSender:
-    """Background sender thread that forwards only the latest hand_angle target."""
-
-    def __init__(
-        self,
-        client: RM65HandClient,
-        rate_hz: float,
-        deadband: int,
-        use_follow: bool = True,
-    ) -> None:
-        self._client = client
-        self._period = 1.0 / max(rate_hz, 1.0)
-        self._deadband = int(deadband)
-        self._use_follow = bool(use_follow)
-        self._lock = threading.Lock()
-        self._pending: list[int] | None = None
-        self._last_sent: list[int] | None = None
-        self._stop_evt = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="rm65-hand-sender", daemon=True)
-        self._last_err_t = 0.0
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def submit(self, angles: list[int]) -> None:
-        with self._lock:
-            self._pending = list(angles)
-
-    def stop(self) -> None:
-        self._stop_evt.set()
-        self._thread.join(timeout=1.0)
-
-    def _run(self) -> None:
-        while not self._stop_evt.is_set():
-            t0 = time.time()
-            target = None
-            with self._lock:
-                if self._pending is not None:
-                    target = self._pending
-                    self._pending = None
-
-            if target is not None and (
-                self._last_sent is None
-                or any(abs(a - b) >= self._deadband for a, b in zip(target, self._last_sent))
-            ):
-                try:
-                    if self._use_follow:
-                        self._client.hand_follow_angle(target, wait_reply=True)
-                    else:
-                        self._client.set_hand_angle(target, block=False, wait_reply=True)
-                    self._last_sent = target
-                except Exception as exc:
-                    if time.time() - self._last_err_t > 1.0:
-                        print(f"[RM65 Warn] send failed: {exc}")
-                        self._last_err_t = time.time()
-
-            dt = time.time() - t0
-            rem = self._period - dt
-            if rem > 0:
-                self._stop_evt.wait(rem)
 
 
 def main() -> int:
@@ -213,7 +91,7 @@ def main() -> int:
     retargeter = HandRetargeter(cfg_path, "right")
 
     client: RM65HandClient | None = None
-    sender: _AsyncHandSender | None = None
+    sender: AsyncHandSender | None = None
     open_val = 0 if args.zero_is_open else 1000
     open_is_1000 = not args.zero_is_open
 
@@ -227,7 +105,7 @@ def main() -> int:
         client.set_hand_force(args.force)
         print(f"[RM65] Opening left Inspire hand -> {[open_val] * 6}")
         client.set_hand_angle([open_val] * 6, block=True)
-        sender = _AsyncHandSender(
+        sender = AsyncHandSender(
             client=client,
             rate_hz=args.rate_hz,
             deadband=args.deadband,
@@ -237,7 +115,7 @@ def main() -> int:
     else:
         print("[DryRun] Hardware connection disabled; commands will only be printed.")
 
-    camera_input = _create_camera_adapter(args.use_depth, args.camera_id)
+    camera_input = create_camera_adapter(cia, use_depth=args.use_depth, camera_id=args.camera_id, fallback_rgb=False)
 
     vis_ctx = None
     mj_model = None
@@ -289,7 +167,11 @@ def main() -> int:
                         if sender is not None:
                             sender.submit(latest_angles)
                         if (now - last_log_t) >= 1.0:
-                            print(f"[HandAngles] {latest_angles}")
+                            st = camera_input.get_finger_states("right")
+                            al = camera_input.get_finger_extension_alphas("right")
+                            st_t = (st["thumb"], st["index"], st["middle"], st["ring"], st["pinky"])
+                            al_t = tuple(round(al[k], 2) for k in ("thumb", "index", "middle", "ring", "pinky"))
+                            print(f"[HandDiag] st={st_t} al={al_t} hand_angle={latest_angles}")
                             last_log_t = now
 
             if mj_model is not None and mj_data is not None and vis is not None:

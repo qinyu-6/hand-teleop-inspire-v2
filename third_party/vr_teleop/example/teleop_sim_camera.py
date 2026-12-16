@@ -6,6 +6,7 @@ from pathlib import Path as _Path
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "third_party" / "AnyDexRetarget"))
 sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "camera_input"))
+sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "real_control"))
 
 import argparse
 import json
@@ -32,7 +33,14 @@ from util.hand_retarget import (
     default_mediapipe_inspire_config_path,
 )
 
-from camera_input_adapter import CameraInputAdapter
+import camera_input_adapter as cia
+from rm65_hand_client import (
+    INSPIRE_CHANNEL_NAMES,
+    AsyncHandSender,
+    RM65HandClient,
+    create_camera_adapter,
+    retarget_qpos_to_hand_angles,
+)
 
 _SCENE_DIR = Path(__file__).resolve().parent / "scene"
 
@@ -225,9 +233,34 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     inspire_cfg = args.hand_config or str(default_mediapipe_inspire_config_path())
     hand_retargeter = HandRetargeter(inspire_cfg, "right")
 
-    camera_input = CameraInputAdapter()
+    use_depth = args.use_depth if args.rm65_ip else (not args.no_depth)
+    camera_input = create_camera_adapter(cia, use_depth=use_depth, fallback_rgb=True)
     hand_side = config.get("hand_side", "right")
-    print(f"  Input: Camera (right-hand tracking) -> RM65 + Inspire ({hand_side} hand sim)")
+    print(f"  Input: Camera (right-hand tracking, use_depth={use_depth}) -> RM65 + Inspire ({hand_side} hand sim)")
+
+    rm65_client: RM65HandClient | None = None
+    hand_sender: AsyncHandSender | None = None
+    open_is_1000 = not args.zero_is_open
+    open_val = 1000 if open_is_1000 else 0
+    if args.rm65_ip:
+        rm65_client = RM65HandClient(args.rm65_ip, args.rm65_port, timeout=2.0)
+        rm65_client.connect()
+        ver = rm65_client.get_arm_software_version()
+        volt = rm65_client.get_tool_voltage()
+        print(
+            f"  Real Hand: {args.rm65_ip}:{args.rm65_port} version={ver} tool_voltage={volt} "
+            f"channels={INSPIRE_CHANNEL_NAMES} (open_is_1000={open_is_1000})"
+        )
+        rm65_client.set_hand_speed(args.hand_speed)
+        rm65_client.set_hand_force(args.hand_force)
+        rm65_client.set_hand_angle([open_val] * 6, block=True)
+        hand_sender = AsyncHandSender(
+            rm65_client,
+            rate_hz=args.hand_rate_hz,
+            deadband=args.hand_deadband,
+            use_follow=False,
+        )
+        hand_sender.start()
     
     tracker = WristTracker(
         initial_site_pos, initial_site_quat,
@@ -265,10 +298,17 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                         pts = camera_input.get_landmarks_mediapipe("right")
                         if pts is not None:
                             result = hand_retargeter.retarget_mediapipe(pts)
-                            if result is not None:
+                            if result is not None and np.all(np.isfinite(result)):
                                 latest_hand_qpos = apply_extension_guard(
                                     result, camera_input.get_finger_extension_alphas(), FINGER_QPOS_SLICES
                                 )
+                                if hand_sender is not None:
+                                    hand_sender.submit(
+                                        retarget_qpos_to_hand_angles(
+                                            latest_hand_qpos,
+                                            open_is_1000=open_is_1000,
+                                        )
+                                    )
 
                                 # ---- QposDiag：约每 2 秒一次 ----
                                 if int(time.time() * 10) % 20 == 0:
@@ -298,6 +338,14 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
                 vis.sync()
                 time.sleep(model.opt.timestep)
     finally:
+        if hand_sender is not None:
+            hand_sender.stop()
+        if rm65_client is not None:
+            try:
+                rm65_client.set_hand_angle([open_val] * 6, block=False, wait_reply=True)
+            except Exception as exc:
+                print(f"  [RM65 Warn] failed to reset hand on exit: {exc}")
+            rm65_client.close()
         camera_input.stop()
 
 def main():
@@ -318,6 +366,15 @@ def main():
         "--monitor-dir",
         default=str(_Path(__file__).resolve().parent.parent.parent.parent / "outputs" / "live_monitor"),
     )
+    parser.add_argument("--no-depth", action="store_true", help="Skip OpenNI2 USB depth stream (RGB-only hand mode)")
+    parser.add_argument("--use-depth", action="store_true", help="Force OpenNI2 USB depth probe even when --rm65-ip is set")
+    parser.add_argument("--rm65-ip", default=None, help="Optional RM65 controller IP to mirror hand control onto real Inspire Hand")
+    parser.add_argument("--rm65-port", type=int, default=8080, help="RM65 JSON TCP port")
+    parser.add_argument("--hand-rate-hz", type=float, default=12.0, help="Max real hand command rate (Hz)")
+    parser.add_argument("--hand-deadband", type=int, default=15, help="Min angle delta (0..1000) to trigger real hand send")
+    parser.add_argument("--hand-speed", type=int, default=800, help="Real Inspire hand speed (1..1000)")
+    parser.add_argument("--hand-force", type=int, default=400, help="Real Inspire hand force (1..1000)")
+    parser.add_argument("--zero-is-open", action="store_true", help="Use 0=open, 1000=closed instead of 1000=open, 0=closed")
     args = parser.parse_args()
     robot_name = args.robot
     if args.hand_side == "left" and robot_name == "rm65_inspire":
