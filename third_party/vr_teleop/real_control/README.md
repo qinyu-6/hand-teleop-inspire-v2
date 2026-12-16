@@ -14,7 +14,7 @@
 
 | 文件 | 角色与职责 |
 | :--- | :--- |
-| [`rm65_hand_client.py`](./rm65_hand_client.py) | 底层通信与映射库：实现 `RM65HandClient`（TCP `8080` 换行符分隔 JSON 协议）、`AsyncHandSender`（后台最新值覆盖发送线程，默认 `12 Hz`、`deadband=15`）、`retarget_qpos_to_hand_angles()`（12 维弧度 → 6 通道 `0..1000`）以及 `create_camera_adapter()`（含 `2.5s` OpenNI2 子进程超时探测与纯 RGB 降级）。 |
+| [`rm65_hand_client.py`](./rm65_hand_client.py) | 底层通信与映射库：实现 `RM65HandClient`（TCP `8080` 换行符分隔 JSON 协议）、`RealHandAngleFilter`（低延迟速度自适应 EMA + 单通道回差防微抖）、`AsyncHandSender`（后台最新值覆盖发送线程，默认 `15 Hz`、`deadband=14`）、`retarget_qpos_to_hand_angles()`（12 维弧度 → 6 通道 `70..1000`）以及 `create_camera_adapter()`（含 `2.5s` OpenNI2 子进程超时探测与纯 RGB 降级）。 |
 | [`test_hand_ethernet.py`](./test_hand_ethernet.py) | 联调诊断与通道排查工具：只读查询版本/机械臂状态/工具端电压，支持全通道或单通道微动验证顺序与开合方向。 |
 | [`teleop_real_camera_hand.py`](./teleop_real_camera_hand.py) | 独立真机遥操作入口：打开摄像头识别右手手势，经重定向与平滑滤波后实时驱动左手实物，可选 `--sim` 同步开启左手 MuJoCo 预览或 `--dry-run` 离线调试。 |
 | [`../example/teleop_sim_camera.py`](../example/teleop_sim_camera.py) | 仿真/真机一体化主入口：传入 `--hand-side left --rm65-ip 192.168.1.18` 时，由同一套左手镜像仿真界面同步驱动真机左手。 |
@@ -110,8 +110,8 @@
 | `--rm65-ip` / `--rm65-port` | `192.168.1.18` / `8080` | RM65 控制器 IP 与 JSON TCP 端口 |
 | `--camera-id` | `None`（自动识别 Astra Pro） | OpenCV V4L2 彩色相机设备号；留空时自动按设备名匹配 Astra Pro 节点，也可手动指定如 `0` |
 | `--use-depth` | `False` | 开启 OpenNI2 USB 深度流（纯控灵巧手不需要，不建议开启） |
-| `--rate-hz` | `12.0` | 后台 `AsyncHandSender` 最大发包频率（Hz） |
-| `--deadband` | `15` | 任意通道变化量 `>= deadband`（`0..1000` 量程）才实际下发指令 |
+| `--rate-hz` | `15.0` | 后台 `AsyncHandSender` 最大发包频率（Hz） |
+| `--deadband` | `14` | 单通道角度变化量 `>= deadband`（反向变向需 `>= 26`）才更新该通道并触发下发，防止邻指微抖 |
 | `--speed` / `--force` | `500` / `350` | 启动时调用 `set_hand_speed` / `set_hand_force` 设置灵巧手速度与力矩（`1..1000`） |
 | `--min-angle` | `70` | 闭合端安全下限（`0..900`，默认映射 `70..1000`），避免直接下发 `0` 导致机械顶死或过流/堵转保护；`teleop_sim_camera.py` 对应为 `--hand-min-angle` |
 | `--use-follow` | `False` | 改用 `hand_follow_angle` 协议（仅限支持该转发指令的定制 RM65 固件） |

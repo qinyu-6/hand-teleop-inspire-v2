@@ -66,8 +66,8 @@ def main() -> int:
     parser.add_argument("--camera-id", type=int, default=None, help="Optional V4L2 camera index (default: auto-detect Astra Pro)")
     parser.add_argument("--use-depth", action="store_true", help="Enable OpenNI2 USB depth stream (not needed for hand)")
     parser.add_argument("--hand-config", default=None, help="Optional retarget YAML path")
-    parser.add_argument("--rate-hz", type=float, default=12.0, help="Max hand command send rate (Hz)")
-    parser.add_argument("--deadband", type=int, default=15, help="Min angle delta (0..1000) to trigger send")
+    parser.add_argument("--rate-hz", type=float, default=15.0, help="Max hand command send rate (Hz)")
+    parser.add_argument("--deadband", type=int, default=14, help="Min per-channel angle delta (0..1000) to trigger send")
     parser.add_argument("--speed", type=int, default=500, help="Inspire hand speed (1..1000)")
     parser.add_argument("--force", type=int, default=350, help="Inspire hand force (1..1000)")
     parser.add_argument("--min-angle", type=int, default=70, help="Safety floor for closed angle (0..900, avoid 0 bottom-out)")
@@ -114,6 +114,9 @@ def main() -> int:
             deadband=args.deadband,
             use_follow=args.use_follow,
             log_path=hand_log,
+            smooth=True,
+            min_angle=args.min_angle if open_is_1000 else 0,
+            max_angle=1000 if open_is_1000 else (1000 - args.min_angle),
         )
         sender.log_event("init", {
             "speed": args.speed,

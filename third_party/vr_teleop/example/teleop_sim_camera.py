@@ -264,6 +264,9 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
             deadband=args.hand_deadband,
             use_follow=False,
             log_path=hand_log,
+            smooth=True,
+            min_angle=args.hand_min_angle if open_is_1000 else 0,
+            max_angle=1000 if open_is_1000 else (1000 - args.hand_min_angle),
         )
         hand_sender.log_event("init", {
             "speed": args.hand_speed,
@@ -386,8 +389,8 @@ def main():
     parser.add_argument("--use-depth", action="store_true", help="Force OpenNI2 USB depth probe even when --rm65-ip is set")
     parser.add_argument("--rm65-ip", default=None, help="Optional RM65 controller IP to mirror hand control onto real Inspire Hand")
     parser.add_argument("--rm65-port", type=int, default=8080, help="RM65 JSON TCP port")
-    parser.add_argument("--hand-rate-hz", type=float, default=12.0, help="Max real hand command rate (Hz)")
-    parser.add_argument("--hand-deadband", type=int, default=15, help="Min angle delta (0..1000) to trigger real hand send")
+    parser.add_argument("--hand-rate-hz", type=float, default=15.0, help="Max real hand command rate (Hz)")
+    parser.add_argument("--hand-deadband", type=int, default=14, help="Min per-channel angle delta (0..1000) to trigger real hand send")
     parser.add_argument("--hand-speed", type=int, default=500, help="Real Inspire hand speed (1..1000)")
     parser.add_argument("--hand-force", type=int, default=350, help="Real Inspire hand force (1..1000)")
     parser.add_argument("--hand-min-angle", type=int, default=70, help="Safety floor for closed angle (0..900, avoid 0 bottom-out)")

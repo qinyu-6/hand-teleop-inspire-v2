@@ -175,21 +175,95 @@ class RM65HandClient:
         return vals
 
 
+class RealHandAngleFilter:
+    """Low-latency velocity-adaptive EMA + per-channel hysteresis filter for real hand angles (0..1000)."""
+
+    def __init__(
+        self,
+        k_min: float = 0.30,
+        k_max: float = 0.78,
+        deadband: int = 14,
+        rev_deadband: int = 26,
+        min_angle: int = 70,
+        max_angle: int = 1000,
+    ) -> None:
+        self.k_min = float(k_min)
+        self.k_max = float(k_max)
+        self.deadband = int(deadband)
+        self.rev_deadband = int(rev_deadband)
+        self.min_angle = int(min_angle)
+        self.max_angle = int(max_angle)
+        self._ema: np.ndarray | None = None
+        self._last_dir = np.zeros(6, dtype=np.int32)
+
+    def update_ema(self, raw_angles: Iterable[int]) -> list[int]:
+        """Update velocity-adaptive EMA at camera frame rate so large deliberate moves track fast."""
+        x = np.asarray(list(raw_angles), dtype=np.float64)
+        if x.shape != (6,):
+            raise ValueError(f"Expected 6 hand_angle values, got {x.shape}")
+        if self._ema is None:
+            self._ema = x.copy()
+        else:
+            diff = x - self._ema
+            adiff = np.abs(diff)
+            t = np.clip((adiff - 15.0) / (120.0 - 15.0), 0.0, 1.0)
+            k = self.k_min + (self.k_max - self.k_min) * t
+            self._ema = self._ema + k * diff
+        clamped = np.clip(np.round(self._ema), self.min_angle, self.max_angle)
+        return [int(v) for v in clamped]
+
+    def quantize_step(self, filtered_angles: list[int], last_sent: list[int] | None) -> list[int] | None:
+        """Apply per-channel deadband & reversal hysteresis against `last_sent`.
+
+        Returns a new 6-channel list only when at least one channel changes enough to send,
+        preventing an active finger from re-transmitting micro-jitter on stationary fingers.
+        """
+        if last_sent is None:
+            return list(filtered_angles)
+
+        out = list(last_sent)
+        changed = False
+        for i in range(6):
+            cand = int(filtered_angles[i])
+            prev = int(last_sent[i])
+            delta = cand - prev
+            into_end = (cand <= self.min_angle + 10 and delta < 0) or (
+                cand >= self.max_angle - 10 and delta > 0
+            )
+            req = 1 if into_end else (self.rev_deadband if delta * int(self._last_dir[i]) < 0 else self.deadband)
+            if abs(delta) >= req:
+                out[i] = cand
+                self._last_dir[i] = 1 if delta > 0 else -1
+                changed = True
+        return out if changed else None
+
+
 class AsyncHandSender:
-    """Background sender thread that forwards only the latest hand_angle target."""
+    """Background sender thread that smooths and forwards only the latest hand_angle target."""
 
     def __init__(
         self,
         client: RM65HandClient,
-        rate_hz: float = 12.0,
-        deadband: int = 15,
+        rate_hz: float = 15.0,
+        deadband: int = 14,
         use_follow: bool = False,
         log_path: str | Path | None = None,
+        smooth: bool = True,
+        rev_deadband: int = 26,
+        min_angle: int = 70,
+        max_angle: int = 1000,
     ) -> None:
         self._client = client
         self._period = 1.0 / max(rate_hz, 1.0)
         self._deadband = int(deadband)
         self._use_follow = bool(use_follow)
+        self._smooth = bool(smooth)
+        self._filter = RealHandAngleFilter(
+            deadband=deadband,
+            rev_deadband=rev_deadband,
+            min_angle=min_angle,
+            max_angle=max_angle,
+        )
         self._lock = threading.Lock()
         self._pending: list[int] | None = None
         self._last_sent: list[int] | None = None
@@ -216,7 +290,7 @@ class AsyncHandSender:
 
     def submit(self, angles: list[int]) -> None:
         with self._lock:
-            self._pending = list(angles)
+            self._pending = self._filter.update_ema(angles) if self._smooth else list(angles)
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -230,16 +304,22 @@ class AsyncHandSender:
     def _run(self) -> None:
         while not self._stop_evt.is_set():
             t0 = time.time()
-            target = None
+            cand = None
             with self._lock:
                 if self._pending is not None:
-                    target = self._pending
+                    cand = self._pending
                     self._pending = None
 
-            if target is not None and (
-                self._last_sent is None
-                or any(abs(a - b) >= self._deadband for a, b in zip(target, self._last_sent))
-            ):
+            target = None
+            if cand is not None:
+                if self._smooth:
+                    target = self._filter.quantize_step(cand, self._last_sent)
+                elif self._last_sent is None or any(
+                    abs(a - b) >= self._deadband for a, b in zip(cand, self._last_sent)
+                ):
+                    target = cand
+
+            if target is not None:
                 try:
                     if self._use_follow:
                         reply = self._client.hand_follow_angle(target, wait_reply=True)
