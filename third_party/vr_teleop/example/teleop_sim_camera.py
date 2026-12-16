@@ -48,9 +48,11 @@ FINGER_QPOS_SLICES = {
 
 CURLED_QPOS_TH = 0.2   # 若某指对应段全部 < 此值，视为“输出仍伸直”
 
-ROBOT_CONFIGS = {
-    "rm65_inspire": {
-        "scene_xml": str(_SCENE_DIR / "scene_rm65_inspire.xml"),
+def _make_rm65_inspire_config(scene_name: str, hand_side: str) -> dict:
+    """Build single-arm RM65 + Inspire Hand simulation config for right or left hand."""
+    return {
+        "scene_xml": str(_SCENE_DIR / scene_name),
+        "hand_side": hand_side,
         "site_name": "rm65_ee_site",
         "base_body_name": "base_link",
         "home_qpos": np.array([0.0, -0.522, -1.81, 0.0099, 0.782, 0.0], dtype=np.float64),
@@ -59,6 +61,11 @@ ROBOT_CONFIGS = {
         "num_hand_actuators": 12,
         "hand_qpos_mapping": [8, 9, 10, 11, 0, 1, 2, 3, 6, 7, 4, 5],
     }
+
+
+ROBOT_CONFIGS = {
+    "rm65_inspire": _make_rm65_inspire_config("scene_rm65_inspire.xml", "right"),
+    "rm65_inspire_left": _make_rm65_inspire_config("scene_rm65_inspire_left.xml", "left"),
 }
 
 def _render_monitor_pair(
@@ -219,7 +226,8 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
     hand_retargeter = HandRetargeter(inspire_cfg, "right")
 
     camera_input = CameraInputAdapter()
-    print("  Input: Camera -> RM65 + Inspire")
+    hand_side = config.get("hand_side", "right")
+    print(f"  Input: Camera (right-hand tracking) -> RM65 + Inspire ({hand_side} hand sim)")
     
     tracker = WristTracker(
         initial_site_pos, initial_site_quat,
@@ -294,7 +302,13 @@ def _run_single_arm(config: dict, args: argparse.Namespace) -> None:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--robot", default="rm65_inspire")
+    parser.add_argument("--robot", default="rm65_inspire", choices=sorted(ROBOT_CONFIGS.keys()))
+    parser.add_argument(
+        "--hand-side",
+        choices=["right", "left"],
+        default=None,
+        help="Simulated Inspire hand side ('left' mirrors right-hand camera input cleanly)",
+    )
     parser.add_argument("--position-scale", type=float, default=1.5)
     parser.add_argument("--hand-config", default=None)
     parser.add_argument("--headless-monitor", action="store_true")
@@ -305,7 +319,12 @@ def main():
         default=str(_Path(__file__).resolve().parent.parent.parent.parent / "outputs" / "live_monitor"),
     )
     args = parser.parse_args()
-    config = ROBOT_CONFIGS[args.robot]
+    robot_name = args.robot
+    if args.hand_side == "left" and robot_name == "rm65_inspire":
+        robot_name = "rm65_inspire_left"
+    elif args.hand_side == "right" and robot_name == "rm65_inspire_left":
+        robot_name = "rm65_inspire"
+    config = ROBOT_CONFIGS[robot_name]
     _run_single_arm(config, args)
 
 if __name__ == "__main__":
