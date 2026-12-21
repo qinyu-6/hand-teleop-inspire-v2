@@ -6,13 +6,14 @@ OpenNI2 深度 + MediaPipe 手腕采样测试。
 
 import os
 from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
 import mediapipe as mp
 from openni import openni2
 
-REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
+REDIST_PATH = str(Path(__file__).resolve().parent / "OpenNI-Linux-x64-2.3" / "Redist")
 COLOR_DEVICE = 2
 
 Y_OFFSET = 0

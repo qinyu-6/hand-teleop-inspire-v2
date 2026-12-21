@@ -27,3 +27,13 @@ __pycache__/
 *.egg-info/
 *.log
 .DS_Store
+
+# 保证本地展开后的 AnyDexRetarget 源码与资产同样被忽略（切换历史版本时不会被 Git 删除）
+third_party/vr_teleop/third_party/AnyDexRetarget/
+
+# 允许跟踪精简运行时资产包（约 16 MB，含 Inspire Hand / RM65 STL / scene XML 与 OpenNI2 Redist）
+!03_runtime_assets/
+!03_runtime_assets/**
+!03_runtime_assets/**/*.stl
+!03_runtime_assets/**/*.STL
+!03_runtime_assets/**/*.obj

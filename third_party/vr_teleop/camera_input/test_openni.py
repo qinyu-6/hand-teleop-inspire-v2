@@ -4,10 +4,11 @@ OpenNI2 + Astra Pro 深度流最小测试。
 """
 
 import os
+from pathlib import Path
 from openni import openni2
 
-# OpenNI2 SDK 的 Redist 路径（根据你的实际解压位置）
-REDIST_PATH = "/home/ljl/project/lingqiaoshou/vr_teleop-master/camera_input/OpenNI-Linux-x64-2.3/Redist"
+# OpenNI2 SDK 的 Redist 路径（自动定位到本地 camera_input/OpenNI-Linux-x64-2.3/Redist）
+REDIST_PATH = str(Path(__file__).resolve().parent / "OpenNI-Linux-x64-2.3" / "Redist")
 
 def main():
     if not os.path.isdir(REDIST_PATH):
